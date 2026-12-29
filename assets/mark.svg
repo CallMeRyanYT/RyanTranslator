@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="crimson" x2=".65" y2="1">
+      <stop stop-color="#FF4766"/><stop offset="1" stop-color="#CD1037"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#crimson)" d="M17 3h30q14 0 14 14v24q0 14-14 14H30l-12 7v-7h-1Q3 55 3 41V17Q3 3 17 3"/>
+  <path stroke="#fff" stroke-width="5" stroke-linecap="round" d="M15 27v5m8.5-12v19M32 14v31m8.5-24v17M49 26v7"/>
+</svg>
