@@ -1,5 +1,6 @@
 """Shared, cancel-aware speech and translation service."""
 
+import logging
 from dataclasses import dataclass
 from threading import Event, RLock, Thread
 from time import perf_counter
@@ -8,8 +9,10 @@ from ryantranslator.config import data_dir
 
 from .glossary import Glossary
 from .models import check_cancelled, prepare_models
-from .stt import Speech, is_junk
+from .stt import Speech, is_english_echo, is_junk
 from .translator import Dialogue
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +24,8 @@ class Result:
     tr_ms: int
     offline: bool
     backend: str = ""
+    lang_gate_ms: int = 0
+    total_ms: int = 0
 
 
 class Engine:
@@ -55,29 +60,58 @@ class Engine:
         start = perf_counter()
         cfg = self.config
         text, language = self.speech.decode(
-            audio, stop, final=final, russian_only=cfg.source == "ru", hide_english=cfg.hide_english
+            audio,
+            stop,
+            final=final,
+            russian_only=cfg.source == "ru",
+            hide_english=cfg.hide_english,
+            strictness=getattr(cfg, "strictness", "strict"),
         )
         if not text:
             return None
         return text, language, round((perf_counter() - start) * 1000)
 
     def translate(self, utterance, final, stop):
-        text, language, stt = utterance
+        text, language, stt_ms = utterance
+        lang_gate_ms = getattr(self.speech.last_metrics, "lang_gate_ms", 0)
         start = perf_counter()
         english, offline = self.translator.translate(text, language, final, stop)
         check_cancelled(stop)
-        if is_junk(english):
+        tr_ms = round((perf_counter() - start) * 1000)
+        if not english or is_junk(english):
+            return None
+        # Layer 3: Reject English echo / already-English text slipping onto the overlay.
+        if (self.config.source == "ru" or self.config.hide_english) and is_english_echo(
+            text, english
+        ):
+            _log.info(
+                "[timing] Subtitle dropped by Layer3 EnglishEcho: original=%r -> %r",
+                text[:60],
+                english[:60],
+            )
             return None
         if final:
             self.translator.remember(text, english)
+        total_ms = stt_ms + tr_ms
+        if final:
+            _log.info(
+                "[timing] Subtitle: STT=%dms | LangGate=%dms | Translate=%dms | Total=%dms | backend=%s",
+                stt_ms,
+                lang_gate_ms,
+                tr_ms,
+                total_ms,
+                self.translator.last_engine,
+            )
         return Result(
             english,
             text,
             language,
-            stt,
-            round((perf_counter() - start) * 1000),
+            stt_ms,
+            tr_ms,
             offline,
             self.translator.last_engine,
+            lang_gate_ms,
+            total_ms,
         )
 
     def recognize(self, audio, final, stop):
@@ -124,6 +158,8 @@ class EnginePool:
                 self.engine = None
             if not self.engine:
                 self.engine = Engine(cfg, progress, stop, self.glossary)
+            else:
+                self.engine.config.strictness = getattr(cfg, "strictness", "strict")
             if self.closed.is_set():
                 self.engine.close()
                 self.engine = None

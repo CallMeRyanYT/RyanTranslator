@@ -11,8 +11,9 @@ import numpy as np
 from .signal import FRAME, RATE
 
 _FRAME_MS = FRAME * 1000 // RATE
-_PARTIAL_FRAMES = round(1000 / _FRAME_MS)
-_MAX_FRAMES = round(7000 / _FRAME_MS)
+_PARTIAL_FRAMES = round(750 / _FRAME_MS)
+_MAX_FRAMES = round(5000 / _FRAME_MS)
+_BREATH_MS = 4200
 _MIN_SPEECH = 4  # 128 ms. A single click should never trigger inference.
 _PAD = 5
 _PRE = math.ceil(350 / _FRAME_MS)
@@ -60,7 +61,7 @@ class Utterance:
 
 
 class Segmenter:
-    def __init__(self, threshold: float = 0.5, silence_ms: int = 450):
+    def __init__(self, threshold: float = 0.5, silence_ms: int = 325):
         self.threshold = threshold
         self.silence_ms = silence_ms
         self._vad = Silero()
@@ -94,8 +95,8 @@ class Segmenter:
         else:
             self._quiet += 1
 
-        # Near the hard cap prefer a breath over splitting a rapid sentence mid-word.
-        breath = len(self._active) * _FRAME_MS >= 6000 and self._quiet >= _PAD
+        # Near the hard 5s cap prefer a breath over splitting a rapid sentence mid-word.
+        breath = len(self._active) * _FRAME_MS >= _BREATH_MS and self._quiet >= _PAD
         if breath or self._quiet * _FRAME_MS >= self.silence_ms or len(self._active) >= _MAX_FRAMES:
             return self.flush()
         # Avoid putting a nearly identical interim ahead of a final on slower CPUs.

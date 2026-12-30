@@ -165,6 +165,14 @@ def main() -> int:
         return 0
     if not server.listen(name):
         logging.warning("Could not listen for second launch: %s", server.errorString())
+
+    mutex = None
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        mutex = kernel32.CreateMutexW(None, False, "RyanTranslator-SingleInstance")
+
     window = Dashboard(Config.load())
 
     def restore():
@@ -174,7 +182,11 @@ def main() -> int:
 
     server.newConnection.connect(restore)
     window.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        if mutex and sys.platform == "win32":
+            ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(mutex)
 
 
 if __name__ == "__main__":

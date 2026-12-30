@@ -1,4 +1,4 @@
-"""Low-latency CPU translation with an optional, time-bounded online pass."""
+"""Low-latency CPU translation with persistent keep-alive web + slang post-processing."""
 
 import logging
 import re
@@ -10,12 +10,21 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
 
+import requests
+from requests.adapters import HTTPAdapter
+
 from .models import check_cancelled
 
-WEB_TIMEOUT = 1.5
+WEB_TIMEOUT = 1.2
 RETRY_DELAY = 30.0
 _log = logging.getLogger(__name__)
 _request_lock = Lock()
+_GTX_URL = "https://translate.googleapis.com/translate_a/single"
+
+_session = requests.Session()
+_adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
+_session.mount("https://", _adapter)
+_session.mount("http://", _adapter)
 
 # Expand spoken shorthand only on the copy passed to the offline model. The
 # displayed transcript and the optional web translator keep the actual words.
@@ -76,7 +85,7 @@ class OpusTranslator:
         pieces = self.source.encode(sentences, out_type=str, add_eos=True)
         results = self.model.translate_batch(
             pieces,
-            beam_size=3 if len(text.split()) >= 9 else 1,
+            beam_size=1,
             no_repeat_ngram_size=3,
             max_decoding_length=min(128, 3 * max(map(len, pieces)) + 10),
         )
@@ -84,13 +93,26 @@ class OpusTranslator:
 
 
 def _google(text: str, language: str, target="en") -> str:
-    import requests
+    """Translate via persistent HTTP keep-alive session (fast JSON endpoint + deep-translator fallback)."""
+    source = language if language in ("ru", "en") else "auto"
+    try:
+        response = _session.get(
+            _GTX_URL,
+            params={"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": text},
+            timeout=WEB_TIMEOUT,
+        )
+        if response.status_code == 200:
+            data = response.json()
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                joined = "".join(str(seg[0]) for seg in data[0] if seg and seg[0])
+                if joined.strip():
+                    return joined.strip()
+    except Exception:
+        pass
+
     from deep_translator import google
 
-    # deep-translator 1.11.4 does not pass a timeout. Scope the adapter to
-    # its Google module, leaving requests and every other HTTP client alone.
-    google.requests = SimpleNamespace(get=partial(requests.get, timeout=WEB_TIMEOUT))
-    source = language if language in ("ru", "en") else "auto"
+    google.requests = SimpleNamespace(get=partial(_session.get, timeout=WEB_TIMEOUT))
     return google.GoogleTranslator(source=source, target=target).translate(text)
 
 
@@ -130,10 +152,11 @@ def _online(text: str, language: str, stop: Event, target="en") -> str | None:
 
 
 class Translator:
-    def __init__(self, local: Callable[[str], str], web: bool, stop: Event):
+    def __init__(self, local: Callable[[str], str], web: bool, stop: Event, glossary=None):
         self.local = local
         self.web = web
         self.stop = stop
+        self.glossary = glossary
         self.retry_at = 0.0
 
     def translate(self, text: str, language: str, final: bool) -> tuple[str, bool]:
@@ -144,7 +167,17 @@ class Translator:
         # Interim RU previews should never wait on the network. Only transmit
         # completed phrases to Google when the local model supports the source.
         if self.web and (final or language != "ru") and time.monotonic() >= self.retry_at:
-            result = _online(text, language, self.stop)
+            query = text
+            tokens = {}
+            if language == "ru" and self.glossary is not None:
+                query, tokens = self.glossary.prepare_slang(text)
+            result = _online(query, language, self.stop)
+            if result and tokens:
+                restored, ok = self.glossary.restore_slang(result, tokens)
+                if ok and restored:
+                    return restored, False
+                # If placeholders were altered by the remote service, retry raw text cleanly.
+                result = _online(text, language, self.stop)
             if result and (result != text or language != "ru"):
                 return result, False
             self.retry_at = time.monotonic() + RETRY_DELAY

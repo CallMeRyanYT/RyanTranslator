@@ -39,11 +39,18 @@ jobs:
             throw "Tag $tag points to another commit. Select the tag or bump the version."
           }
           "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m pip check
       - run: ruff check .
       - run: pytest -v
-      - name: Build, smoke-test and hash portable Windows app
+      - name: Build, smoke-test and package Windows installer & portable ZIP
         shell: cmd
         run: build_release.bat
       - name: Publish Windows release
@@ -51,14 +58,18 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: RyanTranslator ${{ steps.version.outputs.tag }} — Full-Power Cinema & Voice Edition
+          name: RyanTranslator ${{ steps.version.outputs.tag }} — Live Hot-Plug & Auto-Updater
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |
-            Download the win64 ZIP, extract the whole folder, and run RyanTranslator.exe.
-            Quit v1 from the tray first. Press **F9** for Russian-to-English subtitles with animated word reveals and a fading history stack.
-            Local Qwen3 and Russian speech models download on first use. Choose **Voice Studio** to set up a local voice profile and VB-Cable for Discord. Hold **Right Alt** to translate your English, or press **Esc** to cancel.
-            Web translation, remote endpoints and Edge voices send text to the chosen service. Voice cloning and local translation run on your PC.
+            ### Install (Recommended)
+            Download **RyanTranslator-${{ steps.version.outputs.tag }}-Setup.exe** and run it — no admin prompt required. Future updates install automatically in-app with SHA-256 verification.
+
+            ### Portable ZIP
+            Alternatively, download **RyanTranslator-${{ steps.version.outputs.tag }}-win64.zip**, extract the folder, and run `RyanTranslator.exe`.
+
+            Press **F9** for Russian-to-English subtitles, and configure **Voice Studio** to route your mic through VB-Cable for Discord VC.
           files: |
+            dist/RyanTranslator-${{ steps.version.outputs.tag }}-Setup.exe
             dist/RyanTranslator-${{ steps.version.outputs.tag }}-win64.zip
             dist/SHA256SUMS.txt

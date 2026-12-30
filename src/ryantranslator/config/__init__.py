@@ -38,15 +38,16 @@ class Config:
     )
     process_id: int | None = None
     process_name: str = ""
-    preset: str = "large-v3-russian"
-    translator: str = "local"
+    preset: str = "large-v3-turbo"
+    translator: str = "web"
     master_key: str = "F9"
     show_pill: bool = False
     pill_x: int | None = None
     pill_y: int | None = None
     unload_on_pause: bool = False
     web_fallback: bool = False
-    settings_version: int = 2
+    auto_check_updates: bool = True
+    settings_version: int = 3
     endpoint: str = "http://127.0.0.1:11434/v1"
     endpoint_model: str = "qwen3:4b"
     ptt_key: str = "Right Alt"
@@ -61,11 +62,13 @@ class Config:
     normalize_voice: bool = True
     mute_processing: bool = True
     offload_tts: bool = True
-    voice: str = "clone"
+    voice: str = "dmitry"
+    voice_speed: int = 10
     source: str = "ru"
+    strictness: str = "strict"
     hide_english: bool = True
     threshold: float = 0.5
-    silence_ms: int = 450
+    silence_ms: int = 325
     visible: bool = True
     overlay: OverlayConfig = field(default_factory=OverlayConfig)
 
@@ -101,16 +104,26 @@ class Config:
         except (OSError, ValueError, RecursionError):
             return cfg
         if isinstance(raw, dict):
-            if "settings_version" not in raw:
-                # Upgrade the shipped v1 defaults while respecting explicit offline choices.
-                if raw.get("preset") == "large-v3-turbo":
-                    raw.pop("preset")
-                if raw.get("translator") == "web":
-                    raw.pop("translator")
-                if isinstance(raw.get("overlay"), dict):
+            raw = dict(raw)
+            version = raw.get("settings_version", 1)
+            if not isinstance(version, int) or version < 3:
+                # Upgrade older slow defaults (v1/v2) to the ultra-low-latency v3 stack
+                # while respecting explicit custom/offline choices.
+                if raw.get("preset") == "large-v3-russian":
+                    raw.pop("preset", None)
+                if raw.get("translator") == "local":
+                    raw.pop("translator", None)
+                if raw.get("voice") == "clone":
+                    raw.pop("voice", None)
+                if raw.get("silence_ms") == 450:
+                    raw.pop("silence_ms", None)
+                if "settings_version" not in raw and isinstance(raw.get("overlay"), dict):
+                    overlay = dict(raw["overlay"])
                     for k, default in (("max_lines", 2), ("fade_seconds", 6)):
-                        if raw["overlay"].get(k) == default:
-                            raw["overlay"].pop(k)
+                        if overlay.get(k) == default:
+                            overlay.pop(k, None)
+                    raw["overlay"] = overlay
+                raw["settings_version"] = 3
             _restore(cfg, raw)
             if isinstance(raw.get("overlay"), dict):
                 _restore(cfg.overlay, raw["overlay"])
@@ -152,12 +165,14 @@ _CHOICES = {
     "translator": {"local", "web", "offline", "endpoint"},
     "voice": {"clone", "dmitry", "svetlana", "silero"},
     "source": {"ru", "auto"},
+    "strictness": {"strict", "mixed"},
 }
 _LIMITS = {
     "x": (-100000, 100000),
     "y": (-100000, 100000),
     "width": (300, 32000),
     "sidetone": (0, 70),
+    "voice_speed": (-20, 40),
     "pill_x": (-100000, 100000),
     "pill_y": (-100000, 100000),
     "process_id": (1, 2**32 - 1),

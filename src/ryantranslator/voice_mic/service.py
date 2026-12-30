@@ -49,6 +49,7 @@ class VoiceService(QObject):
     live = Signal(bool)
     hud = Signal(str)
     level = Signal(float)
+    timing = Signal(str)
     ended = Signal()
 
     def __init__(self, pool, manager: AudioDeviceManager | None = None, *, poll_interval: float = 1.5):
@@ -64,6 +65,7 @@ class VoiceService(QObject):
         self.reconnecting = False
         self.active_mic_name = ""
         self.active_cable_name = ""
+        self.last_timings: dict[str, int] = {}
         self.thread = None
         self.sidetone = 0
         self.cfg = None
@@ -383,10 +385,13 @@ class VoiceService(QObject):
     def translate(self, cfg, token, audio, text):
         if audio is not None and (len(audio) < 9600 or np.max(np.abs(audio)) < 0.003):
             raise ValueError("No speech heard. Hold the key for a full phrase.")
+        t_total = time.perf_counter()
+        stt_ms = 0
         target = 0.08
         engine = self.pool.acquire(cfg, self.progress, token)
         try:
             if audio is not None:
+                t_stt = time.perf_counter()
                 target = float(np.sqrt(np.mean(audio**2)))
                 speech = soxr.resample(audio, 48000, 16000)
                 processor = SpeechProcessor()
@@ -394,13 +399,28 @@ class VoiceService(QObject):
                     [processor.process(speech[i : i + 512]) for i in range(0, len(speech), 512)]
                 )
                 text, _ = engine.speech.decode(speech, token, mic=True)
+                stt_ms = round((time.perf_counter() - t_stt) * 1000)
             if not text.strip():
                 raise ValueError("No English speech detected.")
             self.progress("Translating English to Russian", 0)
+            t_tr = time.perf_counter()
             ru, _ = engine.translator.translate(text, "en", True, token, reverse=True)
+            tr_ms = round((time.perf_counter() - t_tr) * 1000)
             check_cancelled(token)
         finally:
             self.pool.release(cfg.unload_on_pause and not self.enabled)
         self.status.emit(ru)
+        t_tts = time.perf_counter()
         samples = self.voices.synthesize(ru, cfg, self.progress, token, target)
+        tts_ms = round((time.perf_counter() - t_tts) * 1000)
+        total_ms = round((time.perf_counter() - t_total) * 1000)
+        self.last_timings = {
+            "stt_ms": stt_ms,
+            "tr_ms": tr_ms,
+            "tts_ms": tts_ms,
+            "total_ms": total_ms,
+        }
+        summary = f"STT: {stt_ms}ms | TR: {tr_ms}ms | TTS: {tts_ms}ms | Total: {total_ms}ms"
+        logging.info("[timing] Voice PTT: %s | backend=%s", summary, self.voices.backend)
+        self.timing.emit(summary)
         return samples, ru, text

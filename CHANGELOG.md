@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.1.0 — Ultra-Low Latency, Strict Russian-Only Gate, Hot-Plug & Auto-Updater
+
+- Cut subtitle latency from ~9.4s to **~0.76s** and Voice PTT latency from ~50s to **~0.76s**:
+  - Defaulted Whisper STT to `large-v3-turbo` (`int8_float16`, `beam_size=1`, `best_of=1`, `temperature=0.0`, `condition_on_previous_text=False`, `without_timestamps=True`) with tighter 325ms VAD silence / 5s max chunking.
+  - Added **Turbo Slang Mode** default translator (persistent HTTP keep-alive + `slang_glossary.json` pre/post-processor with instant OPUS fallback) and upgraded Local LLM mode to fast GPU `Qwen2.5-1.5B-Instruct-Q4_K_M` (`n_ctx=512`, `max_tokens=64`, `n_gpu_layers=-1`).
+  - Switched Voice Mic default to zero-disk in-memory `edge-tts` (`ru-RU-DmitryNeural` / `ru-RU-SvetlanaNeural`, adjustable speed `+10%`, 1.2s timeout) with JIT-warmed 48 kHz Silero `v4_ru` offline fallback (~70ms on CPU, 0 GB VRAM); `Qwen3-TTS` voice cloning stays unloaded unless selected.
+  - Added live per-stage millisecond timing telemetry (`STT`, `LangGate`, `TR`, `TTS`, `Total`) in logs, Dashboard header, and Voice Studio.
+- Added a strict **3-Layer Russian-Only Subtitle Gate** (pre-transcription `detect_language` probability gate, post-STT Cyrillic script ratio gate, and English-echo Levenshtein safety filter) with a **Russian-Only gate** strictness toggle (`Strict Russian-Only` vs `Allow Mixed Runglish`).
+- Added Windows `Setup.exe` installer (Inno Setup 6, zero-UAC per-user install, Start Menu & optional Desktop/Startup integration) and SHA-256 verified in-app auto-updater with one-click Dashboard update banner.
+- Added centralized `AudioDeviceManager` with true PortAudio backend re-initialization (`sounddevice` + `pyaudiowpatch`), 600ms debounced Windows Core Audio / `WM_DEVICECHANGE` hot-plug detection, name-based device persistence, `CABLE Input` disconnect muting, and automatic reconnect.
+- Persisted `mic_enabled` so Virtual Mic passthrough resumes automatically on startup, and fixed `float64` vs `float32` dtype mismatch in Voice Studio local monitor playback.
+
 ## v2.0.0 — Full-Power Cinema & Voice Edition
 
 - Animated word reveals and local corrections. The newest line sits below two smaller captions and a fading fourth slot. The renderer measures line height and outlines at display scale.

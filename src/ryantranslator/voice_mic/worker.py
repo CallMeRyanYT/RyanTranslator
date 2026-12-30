@@ -1,10 +1,13 @@
 """Private JSON-lines worker. Runs with the optional, isolated PyTorch interpreter."""
 
+import base64
 import json
 import os
 import sys
 from dataclasses import fields
 from pathlib import Path
+
+import numpy as np
 
 
 def main():
@@ -13,12 +16,13 @@ def main():
     import soundfile as sf
     import torch
 
-    torch.set_num_threads(min(8, max(1, (os.cpu_count() or 8) // 2)))
+    torch.set_num_threads(min(4, max(2, (os.cpu_count() or 8) // 2)))
     model = silero = None
+    silero_warmed = False
     device = None
 
     def process(request):
-        nonlocal model, device, silero
+        nonlocal model, device, silero, silero_warmed
         root = Path(request["models"])
         action = request["action"]
         if action in ("silero", "warm-silero"):
@@ -27,10 +31,24 @@ def main():
                     "tts_models", "model"
                 )
                 silero.to(torch.device("cpu"))
+            if not silero_warmed:
+                # Two short TorchScript JIT passes bring subsequent CPU calls down to ~75-120ms.
+                for _ in range(2):
+                    silero.apply_tts(text="Привет.", speaker="aidar", sample_rate=48000)
+                silero_warmed = True
             if action == "warm-silero":
                 return "Silero • CPU"
-            audio = silero.apply_tts(text=request["text"], speaker="aidar", sample_rate=48000)
-            sf.write(request["output"], audio.cpu().numpy(), 48000)
+            speaker = request.get("speaker") or "aidar"
+            audio = silero.apply_tts(text=request["text"], speaker=speaker, sample_rate=48000)
+            samples = audio.detach().cpu().numpy().astype(np.float32, copy=False)
+            if request.get("inline"):
+                pcm16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                return {
+                    "backend": "Silero • CPU",
+                    "pcm16_b64": base64.b64encode(pcm16).decode("ascii"),
+                    "rate": 48000,
+                }
+            sf.write(request["output"], samples, 48000)
             return "Silero • CPU"
 
         from qwen_tts import Qwen3TTSModel, VoiceClonePromptItem
@@ -97,7 +115,11 @@ def main():
     for line in sys.stdin:
         try:
             with torch.inference_mode():
-                result = {"ok": process(json.loads(line))}
+                payload = process(json.loads(line))
+                if isinstance(payload, dict):
+                    result = {"ok": payload["backend"], **payload}
+                else:
+                    result = {"ok": payload}
         except Exception as exc:
             result = {
                 "error": type(exc).__name__,

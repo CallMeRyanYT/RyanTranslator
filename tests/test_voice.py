@@ -85,9 +85,9 @@ def test_clone_without_profile_stays_local(monkeypatch, tmp_path):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     voices = tts.Voices()
     calls = []
-    monkeypatch.setattr(voices, "_local", lambda action, *args: calls.append(action))
+    monkeypatch.setattr(voices, "_local", lambda action, *args, **kwargs: calls.append(action))
     monkeypatch.setattr(tts, "read_audio", lambda path: np.ones(4800, np.float32))
-    assert len(voices.synthesize("Привет", Config(), lambda *_: None, Event())) == 4800
+    assert len(voices.synthesize("Привет", Config(voice="clone"), lambda *_: None, Event())) == 4800
     assert calls == ["silero"]
 
 

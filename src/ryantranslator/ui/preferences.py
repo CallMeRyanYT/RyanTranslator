@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from threading import Thread
+from threading import Event, Thread
 
 from PySide6.QtCore import QObject, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence
@@ -19,7 +19,14 @@ from PySide6.QtWidgets import (
 from ryantranslator import __version__
 from ryantranslator.audio.devices import DEFAULT_HOST_API, DeviceInfo, DeviceSpec, match_device
 from ryantranslator.core.hotkeys import KEYS
-from ryantranslator.core.updates import LATEST, check_release
+from ryantranslator.core.updates import (
+    LATEST,
+    ReleaseInfo,
+    detect_install_dir,
+    download_update,
+    fetch_latest_release,
+    launch_installer,
+)
 
 from .widgets import button, card, label, page, row
 
@@ -47,7 +54,9 @@ class Preferences(QObject):
     changed = Signal()
     style_changed = Signal()
     sources_ready = Signal(object, object, str)
-    update_ready = Signal(str, bool)
+    update_ready = Signal(str, object)
+    update_progress = Signal(str, int)
+    update_finished = Signal(str, object)
 
     def __init__(self, stack, dashboard, cfg):
         super().__init__(dashboard)
@@ -55,11 +64,16 @@ class Preferences(QObject):
         self.dashboard = dashboard
         self.devices = []
         self.processes = []
+        self.available_release: ReleaseInfo | None = None
+        self._updating = False
+        self._update_stop: Event | None = None
         self._audio_page(page(stack))
         self._overlay_page(page(stack))
         self._keys_page(page(stack))
         self.sources_ready.connect(self._sources)
         self.update_ready.connect(self._update)
+        self.update_progress.connect(self._on_update_progress)
+        self.update_finished.connect(self._on_update_finished)
         self._dependencies()
 
     def _bind(self, widget, key, overlay=False):
@@ -128,9 +142,9 @@ class Preferences(QObject):
         self.preset = self._bind(
             combo(
                 [
-                    ("Max Russian accent accuracy  ·  Large v3 Russian", "large-v3-russian"),
+                    ("Ultra-fast Turbo  ·  Large v3 Turbo (Recommended)", "large-v3-turbo"),
                     ("Universal max accuracy  ·  Large v3", "large-v3"),
-                    ("Ultra-fast Turbo  ·  Large v3 Turbo", "large-v3-turbo"),
+                    ("Russian accent fine-tune  ·  Large v3 Russian", "large-v3-russian"),
                 ]
             ),
             "preset",
@@ -146,17 +160,35 @@ class Preferences(QObject):
         self.translator = self._bind(
             combo(
                 [
-                    ("Local slang & accent repair  ·  Qwen3 4B", "local"),
-                    ("Ultra-low latency  ·  Web + glossary", "web"),
+                    ("Turbo Slang  ·  Web + Slang Glossary (~150ms)", "web"),
+                    ("Local Fast GPU  ·  Qwen2.5 1.5B (~200ms)", "local"),
                     ("OpenAI-compatible endpoint", "endpoint"),
-                    ("Offline OPUS  ·  RU → EN only", "offline"),
+                    ("Offline OPUS  ·  RU → EN only (~30ms)", "offline"),
                 ]
             ),
             "translator",
         )
         field(ai, "Translator", self.translator)
-        self.source = self._bind(combo([("Russian only (ru)", "ru"), ("Auto-detect", "auto")]), "source")
+        self.source = self._bind(
+            combo(
+                [
+                    ("Russian Speech Only (Ignore English)", "ru"),
+                    ("Auto-detect (All languages)", "auto"),
+                ]
+            ),
+            "source",
+        )
         field(ai, "Source language", self.source)
+        self.strictness = self._bind(
+            combo(
+                [
+                    ("Strict Russian-Only (Default)", "strict"),
+                    ("Allow Mixed Runglish", "mixed"),
+                ]
+            ),
+            "strictness",
+        )
+        field(ai, "Russian-Only gate", self.strictness)
         self.hide_english = self._bind(QCheckBox("Hide English speech"), "hide_english")
         self.fallback = self._bind(
             QCheckBox("Use Google if the translator is unavailable"), "web_fallback"
@@ -196,6 +228,7 @@ class Preferences(QObject):
         self.changed.emit()
 
     def _dependencies(self):
+        self.strictness.setEnabled(self.cfg.source == "ru")
         self.hide_english.setVisible(self.cfg.source == "auto")
         self.hide_english.setEnabled(self.cfg.source == "auto")
         self.process_box.setEnabled(self.cfg.mode == "process")
@@ -204,10 +237,10 @@ class Preferences(QObject):
         self.fallback.setVisible(self.cfg.translator in ("local", "endpoint"))
         self.privacy.setText(
             {
-                "local": "Local OPUS previews appear immediately. Qwen3 refines finished phrases, using six previous lines. The first download includes 2.5 GB for Qwen.",
-                "web": "Final phrases go to Google. Offline Russian translation takes over if the service is unavailable.",
+                "web": "Turbo Slang combines fast keep-alive translation with the local Russian slang/mat glossary (~150ms) and instant offline OPUS fallback.",
+                "local": "Local Qwen2.5 1.5B runs on GPU (~1.2 GB VRAM, ~200ms) with instant OPUS previews and 4-turn context.",
                 "endpoint": "Your endpoint receives text, matching slang and recent context. Use HTTPS or localhost. No API key is saved.",
-                "offline": "Speech and translation stay on this PC. Select Qwen, Web or an endpoint for the English-to-Russian mic.",
+                "offline": "Speech and translation stay 100% offline on this PC (~30ms OPUS RU → EN).",
             }[self.cfg.translator]
         )
 
@@ -412,13 +445,34 @@ class Preferences(QObject):
         updates.addLayout(
             row(label("Updates", "title"), None, label(f"Installed  v{__version__}", "chip"))
         )
-        self.update_status = label("Checking GitHub…", "sub", True)
-        self.check_button = button("Check for updates", self.check, "reload")
-        self.open_button = button(
-            "Open latest release", lambda: QDesktopServices.openUrl(QUrl(LATEST)), "export"
+        self.auto_update = self._bind(
+            QCheckBox("Automatically check for updates on startup"), "auto_check_updates"
         )
+        updates.addWidget(self.auto_update)
+        self.update_status = label("Ready to check GitHub", "sub", True)
+        self.update_bar = QProgressBar()
+        self.update_bar.setTextVisible(False)
+        self.update_bar.hide()
+        self.install_button = button(
+            "Download && install", self.install_update, "export", "primary"
+        )
+        self.install_button.hide()
+        self.cancel_update_button = button("Cancel", self.cancel_update)
+        self.cancel_update_button.hide()
+        self.check_button = button("Check for updates", self.check, "reload")
+        self.open_button = button("Open latest release", self._open_release, "export")
         self.open_button.hide()
-        updates.addLayout(row(self.update_status, None, self.open_button, self.check_button))
+        updates.addWidget(self.update_bar)
+        updates.addLayout(
+            row(
+                self.update_status,
+                None,
+                self.cancel_update_button,
+                self.install_button,
+                self.open_button,
+                self.check_button,
+            )
+        )
         tray = card(layout)
         tray.addLayout(
             row(
@@ -429,14 +483,91 @@ class Preferences(QObject):
         )
         layout.addStretch()
 
-    def check(self):
+    def _open_release(self, _checked: bool = False):
+        url = self.available_release.html_url if self.available_release else LATEST
+        QDesktopServices.openUrl(QUrl(url))
+
+    def check(self, _checked: bool = False):
+        if self._updating or not self.check_button.isEnabled():
+            return
         self.check_button.setEnabled(False)
         self.update_status.setText("Checking GitHub…")
         Thread(
-            target=lambda: self.update_ready.emit(*check_release()), daemon=True, name="updates"
+            target=lambda: self.update_ready.emit(*fetch_latest_release()),
+            daemon=True,
+            name="updates",
         ).start()
 
-    def _update(self, text, newer):
+    def _update(self, text, release):
+        self.available_release = release
         self.update_status.setText(text)
-        self.open_button.setVisible(newer)
+        has_release = release is not None
+        can_install = bool(has_release and release.can_auto_update)
+        self.open_button.setVisible(has_release)
+        self.install_button.setVisible(can_install)
+        if can_install:
+            self.install_button.setText(f"Install {release.tag}")
+        self.check_button.setEnabled(not self._updating)
+        self.dashboard.show_update_banner(release)
+
+    def install_update(self, _checked: bool = False):
+        release = self.available_release
+        if self._updating or release is None or not release.can_auto_update:
+            return
+        self._updating = True
+        stop = self._update_stop = Event()
+        self.install_button.setEnabled(False)
+        self.check_button.setEnabled(False)
+        self.cancel_update_button.show()
+        self.update_bar.setValue(0)
+        self.update_bar.show()
+        self.dashboard.set_update_busy(f"Downloading {release.tag}…")
+
+        def work():
+            try:
+                path = download_update(release, self.update_progress.emit, stop)
+                self.update_finished.emit("", path)
+            except InterruptedError:
+                self.update_finished.emit("Update cancelled", None)
+            except Exception as exc:
+                logging.warning("Auto-update failed: %s", exc)
+                self.update_finished.emit(str(exc) or "Update download failed.", None)
+
+        Thread(target=work, daemon=True, name="update-download").start()
+
+    def cancel_update(self, _checked: bool = False):
+        if self._update_stop is not None:
+            self._update_stop.set()
+
+    def _on_update_progress(self, text, percent):
+        if not self._updating:
+            return
+        label_text = f"{text}  ·  {percent}%" if percent else text
+        self.update_status.setText(label_text)
+        self.update_bar.setValue(percent)
+        self.dashboard.set_update_busy(label_text)
+
+    def _on_update_finished(self, error, path):
+        self._updating = False
+        self._update_stop = None
+        self.cancel_update_button.hide()
+        self.update_bar.hide()
         self.check_button.setEnabled(True)
+        self.install_button.setEnabled(True)
+        if path is not None:
+            try:
+                launch_installer(path, silent=True, install_dir=detect_install_dir())
+            except Exception as exc:
+                logging.exception("Failed to launch update installer")
+                msg = f"Could not launch installer: {exc}"
+                self.update_status.setText(msg)
+                self.dashboard.note.setText(msg)
+                self.dashboard.show_update_banner(self.available_release)
+                return
+            self.update_status.setText("Installing update…")
+            self.dashboard.quit()
+            return
+        if error:
+            self.update_status.setText(error)
+            self.dashboard.note.setText(error)
+            self.dashboard.show_update_banner(self.available_release)

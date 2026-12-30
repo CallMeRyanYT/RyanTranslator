@@ -23,10 +23,10 @@ def test_matched_terms_only_and_live_persistent_edits(tmp_path):
     chat = messages("Забей, бро!", [[str(n)] for n in range(10)], g)
     payload = json.loads(chat[1]["content"])
     assert set(payload["hints"]) == {"забей", "бро"}
-    assert payload["previous"] == [[str(n)] for n in range(4, 10)]
+    assert payload["previous"] == [[str(n)] for n in range(6, 10)]
     assert "/no_think" in chat[0]["content"]
     assert prompt_for(chat).endswith("<think>\n\n</think>\n\n")
-    assert OPTIONS == dict(temperature=0.35, top_p=0.8, presence_penalty=1.2, max_tokens=120)
+    assert OPTIONS == dict(temperature=0.2, top_p=0.85, presence_penalty=1.0, max_tokens=64)
     assert Glossary(path).exact("Жёлтый мост!") == "the yellow spawn"
     g.edit("Жёлтый мост", None)
     assert not Glossary(path).exact("Жёлтый мост!")

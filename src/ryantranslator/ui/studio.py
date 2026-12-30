@@ -58,10 +58,10 @@ class Studio(QObject):
         self.key = combo([(key, key) for key in HOLD])
         self.voice = combo(
             [
-                ("My voice  ·  Qwen3-TTS  /  Silero until a profile is built", "clone"),
-                ("Silero  ·  Aidar  /  offline CPU", "silero"),
-                ("Dmitry  ·  Edge online", "dmitry"),
-                ("Svetlana  ·  Edge online", "svetlana"),
+                ("Dmitry  ·  Fast Russian Neural (~200ms · 0 VRAM)", "dmitry"),
+                ("Svetlana  ·  Fast Russian Neural (~200ms · 0 VRAM)", "svetlana"),
+                ("Silero  ·  Aidar (Instant Offline CPU · ~80ms)", "silero"),
+                ("Cloned Voice  ·  Qwen3-TTS (Slower)", "clone"),
             ]
         )
         self.key.setCurrentIndex(max(0, self.key.findData(self.cfg.ptt_key)))
@@ -86,6 +86,15 @@ class Studio(QObject):
         self.percent.setFixedWidth(42)
         volume.valueChanged.connect(self._volume)
         field(controls, "Local sidetone", volume, self.percent)
+        speed = QSlider(Qt.Orientation.Horizontal)
+        speed.setRange(-20, 40)
+        speed.setValue(self.cfg.voice_speed)
+        self.speed_label = label(f"{self.cfg.voice_speed:+d}%", "value")
+        self.speed_label.setFixedWidth(48)
+        speed.valueChanged.connect(self._speed)
+        field(controls, "Voice speed", speed, self.speed_label)
+        self.timing = label("STT: — | TR: — | TTS: — | Total: —", "sub")
+        field(controls, "Voice latency", self.timing)
         toggles = []
         for key, title in (
             ("normalize_voice", "Match volume"),
@@ -154,6 +163,8 @@ class Studio(QObject):
         self.service.ended.connect(self._ended)
         self.service.status.connect(self._status)
         self.service.level.connect(self.meter.set_level)
+        self.service.timing.connect(self.timing.setText)
+        self.service.timing.connect(dashboard.latency.setText)
         self.scanned.connect(self._devices)
         self.done.connect(self._done)
         self._sync()
@@ -166,6 +177,10 @@ class Studio(QObject):
         self.service.sidetone = value
         self.percent.setText(f"{value}%")
         self._change("sidetone", value)
+
+    def _speed(self, value):
+        self.speed_label.setText(f"{value:+d}%")
+        self._change("voice_speed", value)
 
     def _change(self, key, value):
         if key == "mic_device":

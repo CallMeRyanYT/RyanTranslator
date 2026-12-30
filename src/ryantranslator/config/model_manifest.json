@@ -51,6 +51,16 @@
       ]
     }
   },
+  "qwen2.5-1.5b": {
+    "repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+    "revision": "91cad51170dc346986eccefdc2dd33a9da36ead9",
+    "files": {
+      "qwen2.5-1.5b-instruct-q4_k_m.gguf": [
+        1117320736,
+        "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e"
+      ]
+    }
+  },
   "qwen3-4b": {
     "repo": "Qwen/Qwen3-4B-GGUF",
     "revision": "bc640142c66e1fdd12af0bd68f40445458f3869b",

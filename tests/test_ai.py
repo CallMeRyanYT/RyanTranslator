@@ -129,8 +129,9 @@ def test_accuracy_presets_preserve_original_and_language_detection(monkeypatch, 
     assert result.english == "Cover me!"
     options = calls[0][1]
     assert options["task"] == "transcribe" and options["language"] is None
-    assert options["beam_size"] == options["best_of"] == 5 and options["patience"] == 1.2
-    assert options["temperature"] == [0.0, 0.2, 0.4] and "пиздец" in options["hotwords"]
+    assert options["beam_size"] == options["best_of"] == 1
+    assert options["temperature"] == 0.0 and options["condition_on_previous_text"] is False
+    assert options["without_timestamps"] is True and "пиздец" in options["hotwords"]
     engine.recognize([], False, Event())
     assert result.original in calls[-1][1]["initial_prompt"]
     engine.speech.last_speech -= 9

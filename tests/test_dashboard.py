@@ -57,9 +57,9 @@ def test_tab_selection_and_safe_device_restore(dashboard):
     prefs.mode.setCurrentIndex(1)
     assert prefs.process_box.isEnabled()
     prefs.preset.setCurrentIndex(2)
-    assert w.cfg.preset == "large-v3-turbo" and prefs.translator.isEnabled()
+    assert w.cfg.preset == "large-v3-russian" and prefs.translator.isEnabled()
     prefs.preset.setCurrentIndex(0)
-    assert w.cfg.preset == "large-v3-russian"
+    assert w.cfg.preset == "large-v3-turbo"
     prefs.source.setCurrentIndex(1)
     assert prefs.hide_english.isEnabled()
     assert w.cfg.source == "auto"

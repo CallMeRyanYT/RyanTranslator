@@ -8,6 +8,8 @@ from PySide6.QtCore import QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QFrame,
+    QHBoxLayout,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -79,6 +81,7 @@ class Dashboard(QMainWindow):
         self.dictionary = Dictionary(self.stack, self)
         self.prefs.changed.connect(self._settings)
         self.prefs.style_changed.connect(self._style)
+        self._update_banner(layout)
         layout.addWidget(self.stack, 1)
         layout.addSpacing(13)
         self.note = label("", "sub", True)
@@ -108,10 +111,49 @@ class Dashboard(QMainWindow):
             self.overlay.setVisible(cfg.visible)
             self.hotplug = AudioHotplugMonitor(self.audio_manager, app=QApplication.instance())
             self.hotplug.start()
-            self.prefs.check()
+            if cfg.auto_check_updates:
+                self.prefs.check()
             self.prefs.refresh(reason="startup")
         self.status_timer = QTimer(self, interval=800)
         self.status_timer.timeout.connect(self._engine_status)
+
+    def _update_banner(self, layout):
+        self.update_banner = QFrame()
+        self.update_banner.setObjectName("card")
+        bar = QHBoxLayout(self.update_banner)
+        bar.setContentsMargins(16, 10, 16, 10)
+        bar.setSpacing(10)
+        self.update_banner_text = label("", "status")
+        self.update_banner_install = button(
+            "Download && install", self.prefs.install_update, "export", "primary"
+        )
+        self.update_banner_open = button("Release notes", self.prefs._open_release, "export")
+        self.update_banner_dismiss = button("Later", self.update_banner.hide, "", "quiet")
+        bar.addWidget(self.update_banner_text)
+        bar.addStretch()
+        bar.addWidget(self.update_banner_install)
+        bar.addWidget(self.update_banner_open)
+        bar.addWidget(self.update_banner_dismiss)
+        self.update_banner.hide()
+        layout.addWidget(self.update_banner)
+
+    def show_update_banner(self, release):
+        if release is None or self.closing:
+            self.update_banner.hide()
+            return
+        self.update_banner_text.setText(f"Update {release.tag} is available")
+        self.update_banner_install.setVisible(release.can_auto_update)
+        self.update_banner_install.setEnabled(True)
+        self.update_banner_install.setText(f"Install {release.tag}")
+        self.update_banner_open.setVisible(not release.can_auto_update)
+        self.update_banner_dismiss.setEnabled(True)
+        self.update_banner.show()
+
+    def set_update_busy(self, text):
+        self.update_banner_text.setText(text)
+        self.update_banner_install.setEnabled(False)
+        self.update_banner_open.hide()
+        self.update_banner.show()
 
     def _emit_audio_updated(self, snapshot, diff, reason):
         try:
@@ -339,6 +381,7 @@ class Dashboard(QMainWindow):
             return
         self.closing = True
         self.save_timer.stop()
+        self.prefs.cancel_update()
         self._save()
         self._cleanup_audio_hooks()
         if self.hotkeys:
@@ -370,13 +413,13 @@ class Dashboard(QMainWindow):
     def _settings_note(self):
         cfg = self.cfg
         mode = {
-            "local": "Local Qwen3 + OPUS",
-            "web": "Web + local fallback",
+            "web": "Turbo Slang (Web + Glossary)",
+            "local": "Local Fast GPU (Qwen2.5 1.5B)",
             "offline": "Offline OPUS",
             "endpoint": "Custom endpoint",
         }[cfg.translator]
         self.note.setText(
-            f"{cfg.preset}   /   {'Russian' if cfg.source == 'ru' else 'Auto'} → English   /   {mode}"
+            f"{cfg.preset}   /   {'Russian Only' if cfg.source == 'ru' else 'Auto'} → English   /   {mode}"
         )
         source = (
             (cfg.process_name if cfg.mode == "process" else "")
@@ -615,7 +658,10 @@ class Dashboard(QMainWindow):
             if phase == "pending":
                 self.untranslated.add(key)
         if key == self.latest_id:
-            self.latency.setText(f"STT {result.stt_ms}ms  |  TR {result.tr_ms}ms")
+            total = result.total_ms or (result.stt_ms + result.tr_ms)
+            self.latency.setText(
+                f"STT: {result.stt_ms}ms | TR: {result.tr_ms}ms | Total: {total}ms"
+            )
 
     @Slot(str)
     def _failed(self, message):
