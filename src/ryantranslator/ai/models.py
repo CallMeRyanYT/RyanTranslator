@@ -2,6 +2,7 @@
 
 import hashlib
 import http.client
+import json
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -88,6 +89,11 @@ SNAPSHOTS = {
 }
 
 
+MANIFEST = Path(__file__).resolve().parents[1] / "config" / "model_manifest.json"
+for _name, _data in json.loads(MANIFEST.read_text(encoding="utf8")).items():
+    SNAPSHOTS[_name] = Snapshot(**_data)
+
+
 def check_cancelled(stop: Event) -> None:
     if stop.is_set():
         raise InterruptedError("Model preparation stopped")
@@ -127,7 +133,9 @@ def _fetch(url: str, part: Path, size: int, update: Callable[[int], None], stop:
 
 
 def _ensure_file(snapshot: Snapshot, path: Path, update: Callable[[int], None], stop: Event) -> None:
-    size, expected = snapshot.files[path.name]
+    nested = "/".join(path.parts[-2:])
+    name = nested if nested in snapshot.files else path.name
+    size, expected = snapshot.files[name]
     if path.is_file():
         stat = path.stat()
         key = (stat.st_mtime_ns, stat.st_ino, expected)
@@ -135,7 +143,7 @@ def _ensure_file(snapshot: Snapshot, path: Path, update: Callable[[int], None], 
             _verified[path] = key
             return
     part = path.with_suffix(path.suffix + ".part")
-    url = f"https://huggingface.co/{snapshot.repo}/resolve/{snapshot.revision}/{path.name}"
+    url = f"https://huggingface.co/{snapshot.repo}/resolve/{snapshot.revision}/{name}"
     for attempt in range(3):
         check_cancelled(stop)
         try:
@@ -177,6 +185,7 @@ def prepare_models(root: Path, preset: str, direct: bool, progress: Progress, st
         progress(f"Checking {name}", completed * 95 // total)
         for filename, (size, _) in snapshot.files.items():
             check_cancelled(stop)
+            (folder / filename).parent.mkdir(exist_ok=True, parents=True)
             _ensure_file(snapshot, folder / filename, report, stop)
             completed += size
     check_cancelled(stop)

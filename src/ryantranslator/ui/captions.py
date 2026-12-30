@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+from time import monotonic
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont, QFontMetricsF, QTextLayout, QTextOption
@@ -12,6 +13,9 @@ class Caption:
     english: str
     original: str
     final: bool
+    serial: int
+    touched: float
+    utterance: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -55,22 +59,55 @@ class SubtitleQueue:
     def __init__(self):
         self._finals: deque[Caption] = deque(maxlen=4)
         self.partial: Caption | None = None
+        self.serial = 0
 
     @property
     def latest(self) -> Caption | None:
         return self.partial or (self._finals[-1] if self._finals else None)
 
-    def push(self, english: str, original: str, final: bool) -> bool:
+    def push(self, english: str, original: str, final: bool, utterance=None) -> bool:
         english = " ".join(english.split())
         if not english:
             return False
-        caption = Caption(english, " ".join(original.split()), final)
+        if self.partial is None:
+            self.serial += 1
+        caption = Caption(
+            english, " ".join(original.split()), final, self.serial, monotonic(), utterance
+        )
         if final:
             self.partial = None
             self._finals.append(caption)
         else:
             self.partial = caption
         return True
+
+    def refine(self, utterance, english, original):
+        """Replace only the originating preview, even after it moved into history."""
+        for i, caption in enumerate(self._finals):
+            if caption.utterance == utterance:
+                if caption.english == english:
+                    return False
+                self._finals[i] = Caption(
+                    " ".join(english.split()), original, True, caption.serial, caption.touched, utterance
+                )
+                return True
+        return False
+
+    def stack(self, limit: int) -> list[Caption]:
+        recent = list(self._finals)
+        if self.partial:
+            recent.append(self.partial)
+        return recent[::-1][:limit]
+
+    def expire(self, cutoff: float) -> bool:
+        changed = False
+        while self._finals and self._finals[0].touched <= cutoff:
+            self._finals.popleft()
+            changed = True
+        if self.partial and self.partial.touched <= cutoff:
+            self.partial = None
+            changed = True
+        return changed
 
     def clear(self):
         self.partial = None

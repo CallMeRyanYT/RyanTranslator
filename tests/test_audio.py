@@ -72,12 +72,12 @@ def test_partial_timing_padding_and_finalization(monkeypatch):
     assert not _feed(detector, 0, 30)
     first, second = _feed(detector, 1, 62)
     assert first.id == second.id and not first.final and not second.final
-    assert first.audio.size == (5 + 31) * FRAME
-    assert second.audio.size == (5 + 62) * FRAME
+    assert first.audio.size == (11 + 31) * FRAME
+    assert second.audio.size == (11 + 62) * FRAME
     assert not _feed(detector, 0, 14)
     (final,) = _feed(detector, 0, 1)
     assert final.id == first.id and final.final
-    assert final.audio.size == (5 + 62 + 5) * FRAME
+    assert final.audio.size == (11 + 62 + 5) * FRAME
     assert not detector.flush()
 
 

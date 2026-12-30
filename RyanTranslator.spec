@@ -38,6 +38,9 @@ info = VSVersionInfo(
     ],
 )
 datas = [
+    ("src/ryantranslator/config/*.json", "ryantranslator/config"),
+    ("src/ryantranslator/voice_mic/worker.py", "ryantranslator/voice_mic"),
+    (".cache/llama-cpu/*.dll", "llama-cpu"),
     ("assets/mark.svg", "assets"),
     ("assets/check.svg", "assets"),
     ("assets/chevron.svg", "assets"),
@@ -48,6 +51,12 @@ datas = [
 ]
 datas += collect_data_files("faster_whisper", includes=["assets/*.onnx"])
 for package in (
+    "llama-cpp-python",
+    "sounddevice",
+    "edge-tts",
+    "aiohttp",
+    "jinja2",
+    "diskcache",
     "faster-whisper",
     "ctranslate2",
     "huggingface-hub",
@@ -67,13 +76,22 @@ for package in (
 ):
     datas += copy_metadata(package)
 
-binaries = collect_dynamic_libs("ctranslate2") + collect_dynamic_libs("onnxruntime")
+binaries = (
+    collect_dynamic_libs("llama_cpp")
+    + collect_dynamic_libs("ctranslate2")
+    + collect_dynamic_libs("onnxruntime")
+)
 a = Analysis(
     ["src/ryantranslator/__main__.py"],
     pathex=[str(root / "src")],
     binaries=binaries,
     datas=datas,
-    hiddenimports=["onnxruntime.capi._pybind_state", "PySide6.QtSvg"],
+    hiddenimports=[
+        "onnxruntime.capi._pybind_state",
+        "PySide6.QtSvg",
+        "huggingface_hub.file_download",
+        "llama_cpp.llama_chat_format",
+    ],
     excludes=[
         "torch",
         "tensorflow",
@@ -90,6 +108,14 @@ a = Analysis(
     ],
     noarchive=False,
 )
+# Keep each llama.cpp backend in its own directory. Flat duplicate DLLs
+# would shadow the GPU build when Windows resolves transitive dependencies.
+a.binaries = [
+    entry
+    for entry in a.binaries
+    if entry[0].lower()
+    not in {"ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll", "ggml.dll", "llama.dll", "mtmd.dll"}
+]
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz,

@@ -11,8 +11,8 @@ from ryantranslator.core.updates import check_release, is_newer
 def test_config_round_trip(tmp_path):
     path = tmp_path / "custom" / "data.json"
     cfg = Config.load(path)
-    assert cfg.preset == "large-v3-turbo" and cfg.source == "ru"
-    assert cfg.silence_ms == 450 and cfg.overlay.fade_seconds == 6
+    assert cfg.preset == "large-v3-russian" and cfg.source == "ru"
+    assert cfg.silence_ms == 450 and cfg.overlay.fade_seconds == 7
     cfg.overlay.x = -1200
     cfg.overlay.y = -42
     cfg.overlay.width = 1012
@@ -52,16 +52,14 @@ def test_bad_values_do_not_clobber_valid_preferences(tmp_path):
     assert cfg.threshold == 0.5 and cfg.source == "auto"
     assert cfg.overlay.locked and cfg.overlay.x is None and cfg.overlay.opacity == 55
     assert cfg.overlay.text_color == "#FFFFFF" and cfg.overlay.font_size == 26
-    assert not cfg.use_direct
-    cfg.preset = "small"
-    assert not cfg.use_direct
-    cfg.preset = "medium"
-    assert cfg.use_direct
+    assert cfg.preset == "large-v3-russian"
+    assert cfg.translator == "local" and cfg.hide_english
+    assert cfg.master_key == "F9"
 
 
 def test_versions():
     assert is_newer("v1.10.0", "1.9.0")
-    assert is_newer("2.0.0")
+    assert is_newer("2.0.1") and not is_newer("2.0.0")
     for tag in ("v1.0.0", "0.9.0", "v9.0.0-rc1", "garbage", "v1.2.3 <img>"):
         assert not is_newer(tag)
 

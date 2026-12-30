@@ -1,13 +1,19 @@
 # Third-party components
 
-RyanTranslator's MIT license covers the application code. Its dependencies, data and downloaded models retain their own licenses. Package metadata and available license notices accompany the portable build under `_internal`. Exact model revisions and integrity checks are in [models.py](src/ryantranslator/ai/models.py).
+RyanTranslator's MIT license covers the application code. Its dependencies, data and downloaded models retain their own licenses. Package metadata and available license notices accompany the portable build under `_internal`. Exact model revisions and integrity checks are in [models.py](src/ryantranslator/ai/models.py) and the [model manifest](src/ryantranslator/config/model_manifest.json).
 
 ## Speech and translation
 
-- [OpenAI Whisper](https://github.com/openai/whisper), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [CTranslate2](https://github.com/OpenNMT/CTranslate2) and [Silero VAD](https://github.com/snakers4/silero-vad). The packaged speech detector comes from faster-whisper. The Whisper weights download separately from [Mobius Labs](https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo) and [SYSTRAN](https://huggingface.co/SYSTRAN/faster-whisper-small) ([medium](https://huggingface.co/SYSTRAN/faster-whisper-medium)).
+- [OpenAI Whisper](https://github.com/openai/whisper), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [CTranslate2](https://github.com/OpenNMT/CTranslate2) and [Silero VAD](https://github.com/snakers4/silero-vad). The packaged speech detector comes from faster-whisper. The Whisper weights download separately from [Mobius Labs](https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo) and [SYSTRAN](https://huggingface.co/Systran/faster-whisper-large-v3) with the [Russian fine-tune](https://huggingface.co/bzikst/faster-whisper-large-v3-russian) and a [small language detector](https://huggingface.co/Systran/faster-whisper-tiny).
 - [Helsinki-NLP / OPUS-MT Russian to English](https://huggingface.co/Helsinki-NLP/opus-mt-ru-en), University of Helsinki, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). RyanTranslator uses the [Sams200 CTranslate2 conversion](https://huggingface.co/Sams200/opus-mt-ru-en) with [SentencePiece](https://github.com/google/sentencepiece) and int8 inference.
 - [ONNX Runtime](https://github.com/microsoft/onnxruntime), [NumPy](https://numpy.org/), [Hugging Face Tokenizers](https://github.com/huggingface/tokenizers) and [deep-translator](https://github.com/nidhaloff/deep-translator). Google Translate is a third-party service used in web mode. No affiliation with Google or Discord is implied.
 - NVIDIA CUDA 12 runtime, cuBLAS and cuDNN are obtained separately from NVIDIA or PyPI. See the [NVIDIA CUDA toolkit terms](https://docs.nvidia.com/cuda/eula/index.html) and [cuDNN license](https://docs.nvidia.com/deeplearning/cudnn/backend/latest/reference/eula.html).
+
+## Local language and voice engines
+
+- [Qwen3-4B GGUF](https://huggingface.co/Qwen/Qwen3-4B-GGUF) runs with [llama.cpp](https://github.com/ggml-org/llama.cpp) and [llama-cpp-python](https://github.com/abetlen/llama-cpp-python). The Windows package includes CPU and Vulkan backends from the same llama-cpp-python release. Model weights download separately.
+- The optional voice runtime uses [uv](https://github.com/astral-sh/uv), [PyTorch](https://pytorch.org/), [Transformers](https://github.com/huggingface/transformers), [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) and the [0.6B Base checkpoint](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base). [Silero](https://github.com/snakers4/silero-models) provides the separately downloaded v4 Russian voice. Consult model terms before commercial use.
+- [python-sounddevice](https://github.com/spatialaudio/python-sounddevice) uses PortAudio. [edge-tts](https://github.com/rany2/edge-tts) communicates with Microsoft's speech service only when selected. [VB-Cable](https://vb-audio.com/Cable/) is a separate driver installed by the user.
 
 ## Windows distribution
 

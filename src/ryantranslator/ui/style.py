@@ -12,6 +12,7 @@ ASSETS = (
 ) / "assets"
 
 _PATHS = {
+    "mic": "M8 5a4 4 0 0 1 8 0v7a4 4 0 0 1-8 0ZM4 11a8 8 0 0 0 16 0M12 19v4M8 23h8",
     "feed": "M2 10v4m5-9v14m5-17v20m5-15v10m5-7v4",
     "audio": "M4 4v4m0 4v8M2 9h4v3H2zM12 4v10m0 4v2m-2-6h4v4h-4zm10-10v3m0 4v9m-2-13h4v4h-4z",
     "overlay": "M2 4h20v15H2zM6 12h3m3 0h6M6 15h7m3 0h2",
@@ -51,6 +52,13 @@ QWidget { font-family: 'Segoe UI'; font-size: 14px; color: #F6F6FA; }
 QWidget#root, QScrollArea, QScrollArea > QWidget > QWidget { background: #0B0B0E; }
 QWidget#card, QFrame#card { background: #141419; border: 1px solid #27272F; border-radius: 14px; }
 QLabel { background: transparent; }
+QLineEdit, QTableWidget { background: #0E0E13; color: #F2F2F8; border: 1px solid #32323F; border-radius: 7px; padding: 8px; selection-background-color: #803247; }
+QLineEdit:focus { border-color:#E11D48; }
+QTableWidget::item { padding: 4px 12px; border-bottom:1px solid #202028; }
+QHeaderView::section { background:#202028; padding: 7px 12px; color:#D9D9E6; border:none; }
+QPushButton#switch { padding: 11px 15px; font-weight:650; border-radius:10px; }
+QPushButton#switch:checked { background:#E11D48; border-color:#FC476B; color:white; }
+QPushButton#switch:checked:hover { background:#F02B56; }
 QLabel#brand { font-size: 23px; font-weight: 700; letter-spacing: -0.6px; }
 QLabel#title { font-size: 17px; font-weight: 650; }
 QLabel#sub { color: #A5A5B4; font-size: 13px; }
@@ -70,7 +78,7 @@ QPushButton#primary:hover { background: #F02B56; }
 QPushButton#primary:pressed { background: #B7183B; }
 QPushButton#quiet { background: transparent; color: #CBCBD6; border-color: transparent; }
 QPushButton#quiet:hover { background: #282831; color: white; }
-QPushButton#tab { background: transparent; color: #A5A5B6; border: none; border-radius: 0; border-bottom: 2px solid transparent; padding: 11px 14px; }
+QPushButton#tab { background: transparent; color: #A5A5B6; border: none; border-radius: 0; border-bottom: 2px solid transparent; padding: 11px 10px; }
 QPushButton#tab:hover { color: white; background: #17171D; }
 QPushButton#tab:checked { border-bottom-color: #EF315A; color: white; }
 QPushButton:disabled, QComboBox:disabled, QCheckBox:disabled, QPushButton#quiet:disabled { color: #757581; }

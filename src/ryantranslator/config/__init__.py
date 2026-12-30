@@ -22,8 +22,8 @@ class OverlayConfig:
     text_color: str = "#FFFFFF"
     outline: int = 3
     opacity: int = 55
-    max_lines: int = 2
-    fade_seconds: float = 6
+    max_lines: int = 4
+    fade_seconds: float = 7
     show_original: bool = False
     show_dot: bool = False
 
@@ -35,19 +35,31 @@ class Config:
     device_name: str = ""
     process_id: int | None = None
     process_name: str = ""
-    preset: str = "large-v3-turbo"
-    translator: str = "web"
+    preset: str = "large-v3-russian"
+    translator: str = "local"
+    master_key: str = "F9"
+    show_pill: bool = False
+    pill_x: int | None = None
+    pill_y: int | None = None
+    unload_on_pause: bool = False
+    web_fallback: bool = False
+    settings_version: int = 2
+    endpoint: str = "http://127.0.0.1:11434/v1"
+    endpoint_model: str = "qwen3:4b"
+    ptt_key: str = "Right Alt"
+    mic_name: str = ""
+    cable_name: str = ""
+    sidetone: int = 0
+    normalize_voice: bool = True
+    mute_processing: bool = True
+    offload_tts: bool = True
+    voice: str = "clone"
     source: str = "ru"
     hide_english: bool = True
-    direct: bool = False
     threshold: float = 0.5
     silence_ms: int = 450
     visible: bool = True
     overlay: OverlayConfig = field(default_factory=OverlayConfig)
-
-    @property
-    def use_direct(self) -> bool:
-        return self.direct and self.preset == "medium"
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
@@ -57,6 +69,16 @@ class Config:
         except (OSError, ValueError, RecursionError):
             return cfg
         if isinstance(raw, dict):
+            if "settings_version" not in raw:
+                # Upgrade the shipped v1 defaults while respecting explicit offline choices.
+                if raw.get("preset") == "large-v3-turbo":
+                    raw.pop("preset")
+                if raw.get("translator") == "web":
+                    raw.pop("translator")
+                if isinstance(raw.get("overlay"), dict):
+                    for k, default in (("max_lines", 2), ("fade_seconds", 6)):
+                        if raw["overlay"].get(k) == default:
+                            raw["overlay"].pop(k)
             _restore(cfg, raw)
             if isinstance(raw.get("overlay"), dict):
                 _restore(cfg.overlay, raw["overlay"])
@@ -78,14 +100,18 @@ class Config:
 
 _CHOICES = {
     "mode": {"system", "process"},
-    "preset": {"large-v3-turbo", "small", "medium"},
-    "translator": {"web", "offline"},
+    "preset": {"large-v3-turbo", "large-v3", "large-v3-russian"},
+    "translator": {"local", "web", "offline", "endpoint"},
+    "voice": {"clone", "dmitry", "svetlana", "silero"},
     "source": {"ru", "auto"},
 }
 _LIMITS = {
     "x": (-100000, 100000),
     "y": (-100000, 100000),
     "width": (300, 32000),
+    "sidetone": (0, 70),
+    "pill_x": (-100000, 100000),
+    "pill_y": (-100000, 100000),
     "process_id": (1, 2**32 - 1),
     "device_index": (0, 65535),
     "font_size": (16, 64),

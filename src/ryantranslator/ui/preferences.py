@@ -4,8 +4,17 @@ import logging
 from threading import Thread
 
 from PySide6.QtCore import QObject, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices
-from PySide6.QtWidgets import QCheckBox, QColorDialog, QComboBox, QProgressBar, QSizePolicy, QSlider
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QKeySequenceEdit,
+    QLineEdit,
+    QProgressBar,
+    QSizePolicy,
+    QSlider,
+)
 
 from ryantranslator import __version__
 from ryantranslator.core.hotkeys import KEYS
@@ -118,9 +127,9 @@ class Preferences(QObject):
         self.preset = self._bind(
             combo(
                 [
-                    ("Balanced  ·  large-v3-turbo  (recommended)", "large-v3-turbo"),
-                    ("Gaming  ·  small", "small"),
-                    ("Max accuracy  ·  medium", "medium"),
+                    ("Max Russian accent accuracy  ·  Large v3 Russian", "large-v3-russian"),
+                    ("Universal max accuracy  ·  Large v3", "large-v3"),
+                    ("Ultra-fast Turbo  ·  Large v3 Turbo", "large-v3-turbo"),
                 ]
             ),
             "preset",
@@ -136,18 +145,36 @@ class Preferences(QObject):
         self.translator = self._bind(
             combo(
                 [
-                    ("Slang-Smart Free Web + Offline Fallback", "web"),
-                    ("100% Local Offline", "offline"),
+                    ("Local slang & accent repair  ·  Qwen3 4B", "local"),
+                    ("Ultra-low latency  ·  Web + glossary", "web"),
+                    ("OpenAI-compatible endpoint", "endpoint"),
+                    ("Offline OPUS  ·  RU → EN only", "offline"),
                 ]
             ),
             "translator",
         )
         field(ai, "Translator", self.translator)
-        self.source = self._bind(combo([("Russian (ru)", "ru"), ("Auto-detect", "auto")]), "source")
+        self.source = self._bind(combo([("Russian only (ru)", "ru"), ("Auto-detect", "auto")]), "source")
         field(ai, "Source language", self.source)
         self.hide_english = self._bind(QCheckBox("Hide English speech"), "hide_english")
-        self.direct = self._bind(QCheckBox("Direct Whisper translation (medium only)"), "direct")
-        ai.addLayout(row(self.hide_english, None, self.direct))
+        self.fallback = self._bind(
+            QCheckBox("Use Google if the translator is unavailable"), "web_fallback"
+        )
+        ai.addLayout(row(self.hide_english, None, self.fallback))
+        self.endpoint_fields = []
+        for key, hint in (
+            ("endpoint", "Base URL ending in /v1"),
+            ("endpoint_model", "Model name"),
+            ("api_key", "Optional API key, kept for this session only"),
+        ):
+            entry = QLineEdit(getattr(self.cfg, key, ""))
+            entry.setAccessibleName(hint)
+            entry.setPlaceholderText(hint)
+            if key == "api_key":
+                entry.setEchoMode(QLineEdit.EchoMode.Password)
+            entry.textEdited.connect(lambda value, key=key: self._save_endpoint(key, value))
+            self.endpoint_fields.append(entry)
+            ai.addWidget(entry)
         self.privacy = label("", "sub", True)
         ai.addWidget(self.privacy)
         timing = card(layout)
@@ -163,21 +190,25 @@ class Preferences(QObject):
         )
         layout.addStretch()
 
+    def _save_endpoint(self, key, value):
+        setattr(self.cfg, key, value.strip())
+        self.changed.emit()
+
     def _dependencies(self):
-        self.direct.setEnabled(self.cfg.preset == "medium")
-        self.translator.setEnabled(not self.cfg.use_direct)
+        self.hide_english.setVisible(self.cfg.source == "auto")
         self.hide_english.setEnabled(self.cfg.source == "auto")
         self.process_box.setEnabled(self.cfg.mode == "process")
-        if self.cfg.use_direct:
-            text = "Whisper translates locally on this computer."
-        elif self.cfg.translator == "web":
-            text = (
-                "Web mode sends recognized text to Google for translation. Audio stays on your computer. "
-                "Russian uses the local translator if the web request fails."
-            )
-        else:
-            text = "Audio and text stay on your computer. Local translation supports Russian to English."
-        self.privacy.setText(text)
+        for entry in self.endpoint_fields:
+            entry.setVisible(self.cfg.translator == "endpoint")
+        self.fallback.setVisible(self.cfg.translator in ("local", "endpoint"))
+        self.privacy.setText(
+            {
+                "local": "Local OPUS previews appear immediately. Qwen3 refines finished phrases, using six previous lines. The first download includes 2.5 GB for Qwen.",
+                "web": "Final phrases go to Google. Offline Russian translation takes over if the service is unavailable.",
+                "endpoint": "Your endpoint receives text, matching slang and recent context. Use HTTPS or localhost. No API key is saved.",
+                "offline": "Speech and translation stay on this PC. Select Qwen, Web or an endpoint for the English-to-Russian mic.",
+            }[self.cfg.translator]
+        )
 
     def refresh(self):
         if not self.refresh_button.isEnabled():
@@ -191,7 +222,7 @@ class Preferences(QObject):
 
                 message = (
                     "If app capture fails, all sound from the selected output is captured. "
-                    "Microphone input is never opened."
+                    "Live subtitles only listen to playback."
                     if supports_process_loopback()
                     else "App capture requires Windows build 20348 or newer. Using system audio."
                 )
@@ -264,7 +295,7 @@ class Preferences(QObject):
         self._slider(text, "Font size", "font_size", 16, 64, " px")
         self._slider(text, "Outline", "outline", 0, 8, " px")
         self._slider(text, "Background opacity", "opacity", 0, 95, "%")
-        self._slider(text, "Visible lines", "max_lines", 1, 4, "")
+        self._slider(text, "Subtitle stack depth", "max_lines", 1, 4, "")
         self._slider(text, "Fade after silence", "fade_seconds", 1, 30, " s")
         text.addLayout(
             row(
@@ -293,8 +324,28 @@ class Preferences(QObject):
     def _keys_page(self, layout):
         keys = card(layout)
         keys.addWidget(label("Global hotkeys", "title"))
+        self.master = QKeySequenceEdit(QKeySequence(self.cfg.master_key))
+        self.master.setMaximumSequenceLength(1)
+        self.master.setMaximumWidth(170)
+        self.master_status = label("", "sub")
+        keys.addLayout(
+            row(
+                label("Live subtitles on / off"),
+                None,
+                self.master_status,
+                self.master,
+                button("Apply", self.dashboard.bind_master),
+            )
+        )
+        self.pill = QCheckBox("Show the floating quick toggle")
+        self.pill.setChecked(self.cfg.show_pill)
+        self.pill.toggled.connect(self.dashboard.show_pill)
+        self.unload = QCheckBox("Unload GPU on pause")
+        self.unload.setChecked(self.cfg.unload_on_pause)
+        self.unload.toggled.connect(self.dashboard.unload_setting)
+        keys.addLayout(row(self.pill, None, self.unload))
         self.key_status = {}
-        titles = ("Show or hide overlay", "Lock or unlock overlay", "Pause or resume translation")
+        titles = ("Show or hide overlay", "Lock or unlock overlay", "Alternate live toggle")
         for key, title in zip(KEYS, titles, strict=True):
             self.key_status[key] = label("", "sub")
             keys.addLayout(

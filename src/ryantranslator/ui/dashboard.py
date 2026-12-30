@@ -20,12 +20,16 @@ from PySide6.QtWidgets import (
 )
 
 from ryantranslator import __version__
+from ryantranslator.ai import EnginePool
 from ryantranslator.config import Config
 from ryantranslator.core.hotkeys import Hotkeys
 from ryantranslator.core.pipeline import Session
 
+from .dictionary import Dictionary
+from .hud import Pill, Toast, tray_icon
 from .overlay import Overlay
 from .preferences import Preferences
+from .studio import Studio
 from .style import icon
 from .widgets import History, LevelMeter, button, card, label, page, row, rule
 
@@ -34,9 +38,18 @@ class Dashboard(QMainWindow):
     def __init__(self, cfg: Config, *, interactive=True):
         super().__init__()
         self.setWindowTitle("RyanTranslator")
-        self.setMinimumSize(790, 585)
-        self.resize(976, 730)
+        self.setMinimumSize(850, 585)
+        self.resize(1010, 750)
         self.cfg = cfg
+        self.interactive = interactive
+        self.pool = EnginePool()
+        self.toast = Toast()
+        self.voice_hud = Toast(83)
+        self.pill = Pill(cfg)
+        self.pill.clicked.connect(self.toggle_live)
+        self.pill.moved.connect(self._pill_moved)
+        self.latest_id = (-1, -1)
+        self.untranslated = set()
         self.session = None
         self.closing = False
         self.pending_start = False
@@ -57,6 +70,8 @@ class Dashboard(QMainWindow):
         self.stack = QStackedWidget()
         self._feed(page(self.stack, scroll=False))
         self.prefs = Preferences(self.stack, self, cfg)
+        self.studio = Studio(self.stack, self)
+        self.dictionary = Dictionary(self.stack, self)
         self.prefs.changed.connect(self._settings)
         self.prefs.style_changed.connect(self._style)
         layout.addWidget(self.stack, 1)
@@ -73,22 +88,83 @@ class Dashboard(QMainWindow):
             self.hotkeys = Hotkeys(
                 QApplication.instance(),
                 self,
-                (self.toggle_visibility, self.toggle_lock, self.toggle_pause),
+                (self.toggle_visibility, self.toggle_lock, self.toggle_live),
             )
             for key, status in self.prefs.key_status.items():
                 status.setText(
                     "Registered" if ord(key) in self.hotkeys.bound else "In use by another app"
                 )
+            self.bind_master()
+            self.pill.setVisible(cfg.show_pill)
             self.overlay.setVisible(cfg.visible)
             self.prefs.check()
             self.prefs.refresh()
-            QTimer.singleShot(150, self.prepare)
+            self.studio.scan()
+        self.status_timer = QTimer(self, interval=800)
+        self.status_timer.timeout.connect(self._engine_status)
+
+    def _engine_status(self):
+        engine = self.pool.engine
+        if engine and engine.config.translator == "local":
+            self.prefs.model_status.setText(engine.translator.qwen.status)
+            if self.listening and engine.translator.qwen.loading:
+                self.note.setText(engine.translator.qwen.status + "  ·  Local previews active")
+        if not self.session and not (
+            engine and engine.config.translator == "local" and engine.translator.qwen.loading
+        ):
+            self.status_timer.stop()
+
+    def bind_master(self):
+        key = self.prefs.master.keySequence().toString()
+        if not self.hotkeys:
+            return
+        try:
+            if self.hotkeys.set_master(key, self.toggle_live):
+                self.cfg.master_key = key
+                self.prefs.master_status.setText("Registered")
+                self.save_timer.start()
+                return
+        except ValueError:
+            pass
+        try:
+            ok = self.hotkeys.set_master(self.cfg.master_key, self.toggle_live)
+        except ValueError:
+            ok = False
+        self.prefs.master_status.setText(
+            f"Unavailable • still using {self.cfg.master_key}" if ok else "In use or unsupported"
+        )
+
+    def show_pill(self, value):
+        self.cfg.show_pill = value
+        self.pill.setVisible(value)
+        self.save_timer.start()
+
+    def _pill_moved(self, x, y):
+        self.cfg.pill_x, self.cfg.pill_y = x, y
+        self.save_timer.start()
+
+    def unload_setting(self, value):
+        self.cfg.unload_on_pause = value
+        if self.session:
+            self.session.config.unload_on_pause = value
+        if value and not self.session and not self.studio.service.enabled:
+            self.pool.unload_idle()
+        self.save_timer.start()
+
+    def toggle_mic(self):
+        self.studio.toggle()
+        self._sync_controls()
 
     def _header(self, layout):
         mark = label()
         mark.setPixmap(QApplication.windowIcon().pixmap(42, 42))
-        self.action = button("Start live translation", self.toggle_live, "play", "primary")
-        self.device = label("Detecting…", "chip")
+        self.action = button("Subtitles  OFF", self.toggle_live, "overlay", "switch")
+        self.mic_button = button("Mic EN → RU  OFF", self.toggle_mic, "mic", "switch")
+        self.action.setCheckable(True)
+        self.mic_button.setCheckable(True)
+        self.action.setMinimumWidth(150)
+        self.mic_button.setMinimumWidth(172)
+        self.device = label("Model idle", "chip")
         self.latency = label("STT   —   |   TR   —", "sub")
         self.latency.setToolTip("Speech recognition and translation time for the latest caption")
         layout.addLayout(
@@ -98,8 +174,8 @@ class Dashboard(QMainWindow):
                 label(f"v{__version__}", "version"),
                 None,
                 self.device,
-                self.latency,
                 self.action,
+                self.mic_button,
             )
         )
         layout.addSpacing(17)
@@ -108,8 +184,10 @@ class Dashboard(QMainWindow):
             [
                 ("Live Feed", "feed"),
                 ("Audio && AI", "audio"),
-                ("Overlay Style", "overlay"),
-                ("Hotkeys && Updates", "keys"),
+                ("Overlay", "overlay"),
+                ("Shortcuts", "keys"),
+                ("Voice Studio", "mic"),
+                ("Dictionary", "text"),
             ]
         ):
             tab = button(title, lambda checked, i=i: self._navigate(i), symbol, "tab")
@@ -124,7 +202,10 @@ class Dashboard(QMainWindow):
         for i, tab in enumerate(self.tabs):
             tab.setChecked(i == index)
             tab.setIcon(
-                icon(("feed", "audio", "overlay", "keys")[i], "#FC476B" if i == index else "#AAAABA")
+                icon(
+                    ("feed", "audio", "overlay", "keys", "mic", "text")[i],
+                    "#FC476B" if i == index else "#AAAABA",
+                )
             )
 
     def _feed(self, layout):
@@ -133,13 +214,12 @@ class Dashboard(QMainWindow):
         self.source = label("System output", "sub")
         self.source.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.source.setMinimumWidth(20)
-        self.pause_button = button("Pause", self.toggle_pause, "pause")
         self.lock_button = button("", self.toggle_lock)
         controls.addLayout(
             row(
                 self.state,
                 self.source,
-                self.pause_button,
+                self.latency,
                 self.lock_button,
                 button("Test subtitle", self.preview, "overlay"),
             )
@@ -176,7 +256,8 @@ class Dashboard(QMainWindow):
         self.tray = QSystemTrayIcon(QApplication.windowIcon(), self)
         menu = QMenu(self)
         menu.addAction("Open dashboard", self.restore)
-        self.tray_pause = menu.addAction("Pause translation", self.toggle_pause)
+        self.tray_pause = menu.addAction("Toggle live subtitles", self.toggle_live)
+        self.tray_mic = menu.addAction("Toggle voice mic", self.toggle_mic)
         self.tray_lock = menu.addAction("Unlock overlay", self.toggle_lock)
         menu.addSeparator()
         menu.addAction("Quit", self.quit)
@@ -187,11 +268,8 @@ class Dashboard(QMainWindow):
         self._sync_controls()
 
     def _tray_activated(self, reason):
-        if reason in (
-            QSystemTrayIcon.ActivationReason.Trigger,
-            QSystemTrayIcon.ActivationReason.DoubleClick,
-        ):
-            self.restore()
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.toggle_live()
 
     def restore(self):
         self.showNormal()
@@ -216,6 +294,12 @@ class Dashboard(QMainWindow):
         if self.tray:
             self.tray.hide()
         self.overlay.hide()
+        self.toast.hide()
+        self.voice_hud.hide()
+        self.pill.hide()
+        self.studio.close()
+        self.status_timer.stop()
+        self.pool.close()
         self.hide()
         if self.session:
             self.session.cancel()
@@ -233,13 +317,12 @@ class Dashboard(QMainWindow):
 
     def _settings_note(self):
         cfg = self.cfg
-        mode = (
-            "Direct Whisper"
-            if cfg.use_direct
-            else "Local offline"
-            if cfg.translator == "offline"
-            else "Web mode sends text to Google • local fallback"
-        )
+        mode = {
+            "local": "Local Qwen3 + OPUS",
+            "web": "Web + local fallback",
+            "offline": "Offline OPUS",
+            "endpoint": "Custom endpoint",
+        }[cfg.translator]
         self.note.setText(
             f"{cfg.preset}   /   {'Russian' if cfg.source == 'ru' else 'Auto'} → English   /   {mode}"
         )
@@ -300,10 +383,16 @@ class Dashboard(QMainWindow):
 
     def _sync_controls(self):
         live = bool(self.session and not self.session.prepare_only and not self.session.stop.is_set())
-        paused = live and self.session.paused.is_set()
-        self.pause_button.setEnabled(live and self.listening)
-        self.pause_button.setText("Resume" if paused else "Pause")
-        self.pause_button.setIcon(icon("play" if paused else "pause"))
+        stop = live or self.pending_start
+        mic = self.studio.service.enabled
+        self.pill.sync(stop, mic)
+        self.action.setChecked(stop)
+        self.action.setText("Subtitles   ON" if stop else "Subtitles   OFF")
+        self.action.setIcon(icon("overlay", "#FFFFFF" if stop else "#AAAABA"))
+        self.mic_button.setText("Mic EN → RU   ON" if mic else "Mic EN → RU   OFF")
+        self.mic_button.setChecked(mic)
+        self.mic_button.setEnabled(mic or self.studio.busy is None)
+        self.mic_button.setIcon(icon("mic", "#FFFFFF" if mic else "#AAAABA"))
         lock = self.cfg.overlay.locked
         self.lock_button.setText("Unlock overlay" if lock else "Lock overlay")
         self.prefs.position.setText("Unlock && position overlay" if lock else "Lock overlay")
@@ -312,12 +401,13 @@ class Dashboard(QMainWindow):
         for control in (self.show_overlay, self.prefs.visibility):
             control.setText("Hide overlay" if self.cfg.visible else "Show overlay")
         if self.tray:
-            self.tray_pause.setEnabled(self.pause_button.isEnabled())
-            self.tray_pause.setText("Resume translation" if paused else "Pause translation")
+            self.tray.setIcon(tray_icon(stop))
+            self.tray.setToolTip(
+                "RyanTranslator • " + ("LIVE" if stop else "OFF") + (" • Mic on" if mic else "")
+            )
+            self.tray_pause.setText("Turn subtitles off" if stop else "Turn subtitles on")
+            self.tray_mic.setText("Disable voice mic" if mic else "Enable voice mic")
             self.tray_lock.setText(self.lock_button.text())
-        stop = live or self.pending_start
-        self.action.setText("Stop live translation" if stop else "Start live translation")
-        self.action.setIcon(icon("stop" if stop else "play", "#FFFFFF"))
         self.prefs.load_button.setEnabled(not live)
         self.prefs.load_button.setText(
             "Cancel" if self.session and self.session.prepare_only else "Prepare model"
@@ -350,25 +440,39 @@ class Dashboard(QMainWindow):
         elif self.session.prepare_only:
             self.pending_start = False
             self.session.cancel()
-            self.action.setEnabled(False)
 
     def toggle_live(self):
-        if self.session is None:
-            self._start(False)
-        elif self.session.prepare_only and not self.pending_start:
+        if self.closing:
+            return
+        job = self.session
+        enabled = self.pending_start or bool(job and not job.prepare_only and not job.stop.is_set())
+        if self.interactive:
+            self.toast.present(
+                "RyanTranslator: OFF" if enabled else "RyanTranslator: LIVE", not enabled, 1200
+            )
+        if enabled:
+            self.pending_start = False
+            job.cancel()
+            self.state.setText("Off")
+            self.overlay.clear()
+            self.overlay.set_status("idle")
+            self.meter.reset()
+            for bar in (self.progress, self.prefs.progress):
+                bar.hide()
+            self._sync_controls()
+        elif job:
             self.pending_start = True
             self._sync_controls()
         else:
-            self.pending_start = False
-            self.session.cancel()
-            self.state.setText("Stopping…")
-            self.action.setEnabled(False)
-            self._sync_controls()
+            self._start(False)
 
     def _start(self, prepare_only):
         self.failed = self.listening = False
         self._settings_note()
-        job = Session(self.cfg, prepare_only)
+        self.latest_id = (-1, -1)
+        self.untranslated.clear()
+        self.status_timer.start()
+        job = Session(self.cfg, prepare_only, self.pool)
         self.session = job
         job.level.connect(self._level)
         job.progress.connect(self._progress)
@@ -382,20 +486,9 @@ class Dashboard(QMainWindow):
         self._progress("Preparing models", 0)
         job.thread.start()
 
-    def toggle_pause(self):
-        job = self.session
-        if not job or not self.pause_button.isEnabled():
-            return
-        pause = not job.paused.is_set()
-        job.set_paused(pause)
-        self.overlay.clear()
-        self.meter.reset()
-        self._translating(False)
-        self._sync_controls()
-
     @Slot(float)
     def _level(self, value):
-        if self.session and not self.session.paused.is_set():
+        if self.session and not self.session.stop.is_set():
             self.meter.set_level(value)
 
     def _set_source(self, text):
@@ -404,6 +497,8 @@ class Dashboard(QMainWindow):
 
     @Slot(str, int)
     def _progress(self, text, percent):
+        if not self.session or self.session.stop.is_set():
+            return
         self.state.setText(f"{percent}%")
         self._set_source(text)
         self.prefs.model_status.setText(f"{text}  ·  {percent}%")
@@ -413,6 +508,8 @@ class Dashboard(QMainWindow):
 
     @Slot(str)
     def _listening(self, text):
+        if not self.session or self.session.stop.is_set():
+            return
         self.listening = True
         self.overlay.discard_partial()
         self._set_source(text)
@@ -423,31 +520,51 @@ class Dashboard(QMainWindow):
     def _translating(self, busy):
         if not self.session or self.session.stop.is_set():
             return
-        status = "paused" if self.session.paused.is_set() else "translating" if busy else "listening"
+        status = "translating" if busy else "listening"
         self.overlay.set_status(status)
         self.state.setText(status.capitalize())
 
-    @Slot(int, object, bool)
-    def _caption(self, generation, result, final):
-        if not self.session or self.session.stop.is_set() or self.session.generation != generation:
+    @Slot(int, int, object, str)
+    def _caption(self, generation, serial, result, phase):
+        job = self.session
+        if not job or job.stop.is_set() or generation != job.generation:
             return
-        if result is None:
-            if final:
+        key = (generation, serial)
+        if phase != "final":
+            if key < self.latest_id:
+                return
+            if key != self.latest_id:
                 self.overlay.discard_partial()
+            self.latest_id = key
+        if result is None:
+            if phase == "pending":
+                self.overlay.discard_partial()
+            self.untranslated.discard(key)
             return
-        self.latency.setText(f"STT {result.stt_ms}ms  |  TR {result.tr_ms}ms")
-        self.overlay.push(result.english, result.original, final)
-        if final:
-            self.history.add(result.english, result.original)
+        english = f"(Russian) {result.english}" if result.language == "ru" else result.english
+        if phase == "final":
+            if key not in self.untranslated and key == self.latest_id:
+                self.overlay.push(english, result.original, True, key)
+            elif key in self.untranslated:
+                self.overlay.refine(key, english, result.original)
+            self.untranslated.discard(key)
+            self.history.add(english, result.original)
             self._count()
-            cfg = self.session.config
-            if cfg.translator == "web" and not cfg.use_direct:
-                engine = "Offline fallback" if result.offline and result.language != "en" else "Web"
-                self.note.setText(f"{cfg.preset}   /   {result.language.upper()} → EN   /   {engine}")
+            self.note.setText(
+                f"{job.config.preset}   /   {result.language.upper()} → EN   /   {result.backend}"
+            )
+        else:
+            self.overlay.push(english, result.original, phase == "pending", key)
+            if phase == "pending":
+                self.untranslated.add(key)
+        if key == self.latest_id:
+            self.latency.setText(f"STT {result.stt_ms}ms  |  TR {result.tr_ms}ms")
 
     @Slot(str)
     def _failed(self, message):
         self.failed = True
+        if self.interactive:
+            self.toast.present("RyanTranslator: OFF • " + message[:90], False, 3200)
         self.state.setText("Stopped")
         self._set_source(message)
         self.note.setText(message[:220])

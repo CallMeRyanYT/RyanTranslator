@@ -7,9 +7,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from ryantranslator.ai import Engine, is_junk, models, translation
+from ryantranslator.ai import Engine, is_junk, models, stt, translation, translator
 from ryantranslator.ai import engine as inference
 from ryantranslator.ai.translation import Translator
+from ryantranslator.config import Config
 
 
 @pytest.mark.parametrize(
@@ -30,10 +31,10 @@ def test_filters_junk(text):
 
 
 def test_filter_thresholds_preserve_short_callouts():
-    assert not is_junk("Да!", 0.65, 2.4)
+    assert not is_junk("Да!", 0.60, 2.2)
     assert not is_junk("Go, go!")
-    assert is_junk("Нет", 0.651)
-    assert is_junk("Left", compression_ratio=2.41)
+    assert is_junk("Нет", 0.601)
+    assert is_junk("Left", compression_ratio=2.21)
 
 
 @pytest.mark.parametrize("failure", [OSError("no internet"), RuntimeError("429"), "", None])
@@ -93,7 +94,7 @@ def test_marian_adds_eos_to_each_sentence():
     assert service.model.translate_batch.call_args.args == (pieces,)
 
 
-def _mock_engine(monkeypatch, tmp_path, preset, language="ru", direct=False, gpu_error=False):
+def _mock_engine(monkeypatch, tmp_path, preset, language="ru", gpu_error=False):
     calls = []
 
     def load(path, device):
@@ -101,53 +102,63 @@ def _mock_engine(monkeypatch, tmp_path, preset, language="ru", direct=False, gpu
             calls.append((device, options))
             if device != "CPU" and gpu_error:
                 raise RuntimeError("Not enough VRAM")
-            text = "Left!" if options["task"] == "translate" else "Слева!"
-            segments = [SimpleNamespace(text=text, no_speech_prob=0.3, compression_ratio=0.8)]
-            return iter(segments), SimpleNamespace(language=language)
+            segments = [SimpleNamespace(text="Прикрой меня!", no_speech_prob=0.3, compression_ratio=0.8)]
+            return iter(segments), SimpleNamespace(
+                language=language,
+                language_probability=0.99,
+                all_language_probs=[("en", 0.01 if language == "ru" else 0.99)],
+            )
 
         return SimpleNamespace(transcribe=transcribe)
 
-    monkeypatch.setattr(inference, "_load", load)
-    monkeypatch.setattr(inference, "detect_device", lambda: "CUDA: RTX")
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(stt, "_load", load)
+    monkeypatch.setattr(stt, "detect_device", lambda: "CUDA: RTX")
     monkeypatch.setattr(inference, "prepare_models", lambda *_: None)
-    monkeypatch.setattr(inference, "OpusTranslator", lambda path: lambda text: "On the left!")
-    engine = Engine(tmp_path, preset, "offline", "auto", True, direct, Mock(), Event())
+    monkeypatch.setattr("ryantranslator.core.runtime.prepare_runtime", lambda *_: None)
+    monkeypatch.setattr(translator, "OpusTranslator", lambda path: lambda text: "Cover me!")
+    engine = Engine(Config(preset=preset, translator="offline"), Mock(), Event())
     return engine, calls
 
 
-@pytest.mark.parametrize("preset", ["large-v3-turbo", "small"])
-def test_direct_setting_never_applies_to_turbo_or_small(monkeypatch, tmp_path, preset):
-    engine, calls = _mock_engine(monkeypatch, tmp_path, preset, direct=True)
-    result = engine.recognize([], final=True)
-    assert result.original == "Слева!"
-    assert result.english == "On the left!"
-    assert [args["task"] for _, args in calls] == ["transcribe"]
+@pytest.mark.parametrize("preset", ["large-v3-russian", "large-v3", "large-v3-turbo"])
+def test_accuracy_presets_preserve_original_and_language_detection(monkeypatch, tmp_path, preset):
+    engine, calls = _mock_engine(monkeypatch, tmp_path, preset)
+    result = engine.recognize([], True, Event())
+    assert result.original == "Прикрой меня!"
+    assert result.english == "Cover me!"
+    options = calls[0][1]
+    assert options["task"] == "transcribe" and options["language"] is None
+    assert options["beam_size"] == options["best_of"] == 5 and options["patience"] == 1.2
+    assert options["temperature"] == [0.0, 0.2, 0.4] and "пиздец" in options["hotwords"]
+    engine.recognize([], False, Event())
+    assert result.original in calls[-1][1]["initial_prompt"]
+    engine.speech.last_speech -= 9
+    engine.recognize([], False, Event())
+    assert result.original not in calls[-1][1]["initial_prompt"]
+    engine.speech.decode([], Event(), mic=True)
+    assert calls[-1][1]["language"] == "en" and not calls[-1][1]["hotwords"]
 
 
-def test_medium_direct_still_preserves_original_for_history(monkeypatch, tmp_path):
-    engine, calls = _mock_engine(monkeypatch, tmp_path, "medium", direct=True)
-    result = engine.recognize([], final=True)
-    assert result.original == "Слева!"
-    assert result.english == "Left!"
-    assert [args["task"] for _, args in calls] == ["translate", "transcribe"]
-
-
-def test_skip_english_after_auto_detect(monkeypatch, tmp_path):
-    engine, calls = _mock_engine(monkeypatch, tmp_path, "small", language="en")
-    assert engine.recognize([], final=True) is None
+@pytest.mark.parametrize("mode", ["ru", "auto"])
+def test_skip_english_after_auto_detect(monkeypatch, tmp_path, mode):
+    engine, calls = _mock_engine(monkeypatch, tmp_path, "large-v3-russian", language="en")
+    engine.config.source = mode
+    assert engine.recognize([], True, Event()) is None
     assert calls[0][1]["language"] is None
 
 
 def test_retry_same_audio_on_cpu_if_gpu_fails_during_decode(monkeypatch, tmp_path):
-    engine, calls = _mock_engine(monkeypatch, tmp_path, "small", gpu_error=True)
-    assert engine.recognize([], final=False).english == "On the left!"
+    engine, calls = _mock_engine(monkeypatch, tmp_path, "large-v3", gpu_error=True)
+    stop = Event()
+    assert engine.recognize([], False, stop).english == "Cover me!"
     assert [device for device, _ in calls] == ["CUDA: RTX", "CPU"]
     assert engine.device == "CPU"
-    engine.stop.set()
+    stop.set()
     with pytest.raises(InterruptedError):
-        engine.recognize([], final=False)
+        engine.recognize([], False, stop)
     engine.close()
-    assert engine.model is engine.translator is None
+    assert engine.speech.model is None
 
 
 def test_resume_interrupted_model_then_load_offline(tmp_path, monkeypatch):
@@ -179,3 +190,14 @@ def test_cancel_model_before_network_access(tmp_path, monkeypatch):
     with pytest.raises(InterruptedError):
         models.prepare_models(tmp_path, "small", False, Mock(), stop)
     request.assert_not_called()
+
+
+def test_independent_language_check_blocks_english_rendered_as_cyrillic(monkeypatch, tmp_path):
+    engine, _ = _mock_engine(monkeypatch, tmp_path, "large-v3-russian")
+    gate = Mock()
+    gate.detect_language.return_value = ("en", 0.7, [])
+    engine.speech.language_check = gate
+    assert engine.recognize([0] * 22000, False, Event()) is None
+    gate.detect_language.return_value = ("en", 0.13, [])
+    assert engine.recognize([0] * 22000, False, Event()).original == "Прикрой меня!"
+    assert gate.detect_language.call_count == 2

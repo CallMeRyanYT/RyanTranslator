@@ -17,6 +17,40 @@ RETRY_DELAY = 30.0
 _log = logging.getLogger(__name__)
 _request_lock = Lock()
 
+# Expand spoken shorthand only on the copy passed to the offline model. The
+# displayed transcript and the optional web translator keep the actual words.
+_SPOKEN = {
+    "ща": "сейчас",
+    "щас": "сейчас",
+    "щяс": "сейчас",
+    "чё": "что",
+    "чо": "что",
+    "ваще": "вообще",
+    "седня": "сегодня",
+    "сёдня": "сегодня",
+    "плиз": "пожалуйста",
+    "спс": "спасибо",
+    "я хз": "я без понятия",
+    "хз": "не знаю",
+    "не пушь": "не атакуй",
+    "не пушьте": "не атакуйте",
+    "не рашите": "не атакуйте сразу",
+    "я на лоу хп": "у меня осталось мало здоровья",
+    "у меня лоу хп": "у меня осталось мало здоровья",
+    "он на лоу хп": "у него осталось мало здоровья",
+    "я афк": "я отошёл от компьютера",
+}
+_SHORTCUT = re.compile(r"\b(" + "|".join(map(re.escape, _SPOKEN)) + r")\b", re.IGNORECASE)
+
+
+def expand_spoken(text: str) -> str:
+    def replace(match):
+        token = match.group()
+        word = _SPOKEN[token.casefold()]
+        return word.capitalize() if token[0].isupper() else word
+
+    return _SHORTCUT.sub(replace, text)
+
 
 class OpusTranslator:
     """Helsinki-NLP/opus-mt-ru-en converted to CTranslate2 by Sams200."""
@@ -42,25 +76,25 @@ class OpusTranslator:
         pieces = self.source.encode(sentences, out_type=str, add_eos=True)
         results = self.model.translate_batch(
             pieces,
-            beam_size=1,
+            beam_size=3 if len(text.split()) >= 9 else 1,
             no_repeat_ngram_size=3,
             max_decoding_length=min(128, 3 * max(map(len, pieces)) + 10),
         )
         return " ".join(self.target.decode(item.hypotheses[0]).strip() for item in results)
 
 
-def _google(text: str, language: str) -> str:
+def _google(text: str, language: str, target="en") -> str:
     import requests
     from deep_translator import google
 
     # deep-translator 1.11.4 does not pass a timeout. Scope the adapter to
     # its Google module, leaving requests and every other HTTP client alone.
     google.requests = SimpleNamespace(get=partial(requests.get, timeout=WEB_TIMEOUT))
-    source = "ru" if language == "ru" else "auto"
-    return google.GoogleTranslator(source=source, target="en").translate(text)
+    source = language if language in ("ru", "en") else "auto"
+    return google.GoogleTranslator(source=source, target=target).translate(text)
 
 
-def _online(text: str, language: str, stop: Event) -> str | None:
+def _online(text: str, language: str, stop: Event, target="en") -> str | None:
     """Bound total time including DNS, redirects and parsing. Drop late results."""
     if not _request_lock.acquire(blocking=False):
         return None
@@ -69,7 +103,7 @@ def _online(text: str, language: str, stop: Event) -> str | None:
 
     def request() -> None:
         try:
-            result = _google(text, language)
+            result = _google(text, language) if target == "en" else _google(text, language, target)
         except Exception as exc:
             # Service exceptions can contain the user's transcript or query URL.
             _log.info("Web translation unavailable: %s", type(exc).__name__)
@@ -115,4 +149,4 @@ class Translator:
                 return result, False
             self.retry_at = time.monotonic() + RETRY_DELAY
         check_cancelled(self.stop)
-        return (self.local(text) if language == "ru" else ""), True
+        return (self.local(expand_spoken(text)) if language == "ru" else ""), True

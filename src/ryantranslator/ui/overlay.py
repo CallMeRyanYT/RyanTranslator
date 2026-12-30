@@ -7,6 +7,7 @@ import logging
 import math
 from ctypes import wintypes
 from dataclasses import dataclass, replace
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import (
@@ -36,7 +37,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from .captions import SubtitleQueue
+from .captions import SubtitleQueue, _wrap
+from .motion import REVEAL, SLIDE, SLOTS, Track, Word, ease, transition
 
 if TYPE_CHECKING:
     from ryantranslator.config import OverlayConfig
@@ -169,16 +171,21 @@ class Overlay(QWidget):
         self._status = "idle"
         self._sample = False
         self._queue = SubtitleQueue()
-        self._rows: list[tuple[_Glyphs, bool]] = []
-        self._outgoing: list[tuple[_Glyphs, bool]] = []
-        self._cache: dict[tuple, _Glyphs] = {}
-        self._latest_count = 0
-        self._enter = _animation(self, 185)
-        self._fade = _animation(self, 420)
+        self._rows = []
+        self._outgoing = []
+        self._cache = {}
+        self._tracks: list[Track] = []
+        self._box = self._prior_box = (0, 0)
+        self._enter = _animation(self, SLIDE)
+        self._enter.setEasingCurve(QEasingCurve.Type.Linear)
+        self._enter.finished.connect(self._settle)
+        self._fade = _animation(self, 360)
         self._fade.finished.connect(self.clear)
         self._silence = QTimer(self)
         self._silence.setSingleShot(True)
         self._silence.timeout.connect(self._fade.start)
+        self._expiry = QTimer(self, singleShot=True)
+        self._expiry.timeout.connect(self._expire)
         self.apply_config(config)
         for screen in QGuiApplication.screens():
             self._watch_screen(screen)
@@ -203,16 +210,19 @@ class Overlay(QWidget):
     def apply_config(self, config: OverlayConfig):
         self._config = replace(config)
         self._normal = _font(config.font_size)
-        self._italic = _font(config.font_size, italic=True)
+        self._italic = self._normal
         self._source = _font(max(13, round(config.font_size * 0.67)), bold=False)
         metrics = QFontMetricsF(self._normal)
-        self._row_height = math.ceil(metrics.height()) + config.outline
-        self._baseline = metrics.ascent() + config.outline / 2
-        self._source_height = math.ceil(QFontMetricsF(self._source).height()) + 4
-        height = 2 * (_BORDER + _PAD) + _HEADER + self._row_height * config.max_lines
-        if config.show_original:
-            height += self._source_height
-        self.setFixedHeight(height)
+        self._row_height = math.ceil(metrics.height()) + 2 * config.outline + 5
+        self._baseline = metrics.ascent() + config.outline + 2
+        self._source_height = math.ceil(QFontMetricsF(self._source).height()) + 10
+        self._base_height = (
+            2 * (_BORDER + _PAD)
+            + _HEADER
+            + math.ceil(self._row_height * (2 + sum(scale for scale, _ in SLOTS[1 : config.max_lines])))
+            + (self._source_height if config.show_original else 0)
+        )
+        self.setFixedHeight(self._base_height)
         self._silence.setInterval(round(config.fade_seconds * 1000))
         self._restore_position()
         self.set_locked(config.locked)
@@ -327,22 +337,42 @@ class Overlay(QWidget):
         if self._config.show_dot:
             self.update()
 
-    def push(self, english: str, original: str = "", final: bool = True):
+    def push(self, english: str, original: str = "", final: bool = True, utterance=None):
         if self._sample:
             self.clear()
         replacing = self._queue.partial is not None
-        if self._queue.push(english, original, final):
+        if self._queue.push(english, original, final, utterance):
             self._fade.stop()
             self._silence.start()
+            self._schedule_expiry()
             self._layout(enter=True, replacing=replacing)
+
+    def refine(self, utterance, english, original):
+        if self._queue.refine(utterance, english, original):
+            self._layout(enter=True, replacing=True)
+
+    def _schedule_expiry(self):
+        older = self._queue.stack(4)[1:]
+        if older:
+            wait = older[-1].touched + self._config.fade_seconds - monotonic()
+            self._expiry.start(max(1, math.ceil(wait * 1000)))
+        else:
+            self._expiry.stop()
+
+    def _expire(self):
+        if self._queue.expire(monotonic() - self._config.fade_seconds):
+            self._layout(enter=True, replacing=True)
+        self._schedule_expiry()
 
     def discard_partial(self):
         if self._queue.partial:
             self._queue.partial = None
-            self._layout()
+            self._schedule_expiry()
+            self._layout(enter=True, replacing=True)
 
     def clear(self):
         self._silence.stop()
+        self._expiry.stop()
         self._fade.stop()
         self._sample = False
         self._queue.clear()
@@ -350,49 +380,166 @@ class Overlay(QWidget):
 
     def preview(self):
         self.clear()
-        self.push("I can hear you loud and clear.", "Я тебя отлично слышу.")
+        self.push("(Russian) I can hear you loud and clear.", "Я тебя отлично слышу.")
         self._sample = True
 
+    def _time(self):
+        return (
+            self._enter.currentTime()
+            if self._enter.state() == QAbstractAnimation.State.Running
+            else self._enter.duration()
+        )
+
+    def _box_at(self, ms):
+        t = ease(ms / SLIDE)
+        return tuple(a + (b - a) * t for a, b in zip(self._prior_box, self._box, strict=True))
+
+    def _settle(self):
+        self._tracks = [Track(t.end, t.end) for t in self._tracks if not t.retiring and t.end.opacity]
+        self._outgoing.clear()
+        self._prior_box = self._box
+        keep = {(t.end.token, t.end.source) for t in self._tracks}
+        self._cache = {k: v for k, v in self._cache.items() if k in keep}
+        self.update()
+
     def _layout(self, *, enter: bool = False, replacing: bool = False):
-        """Shape text once per edit or resize, never in the animation loop."""
-        self._enter.stop()
         config = self._config
+        ms = self._time()
+        previous = []
+        unfinished = {}
+        retiring = []
+        for t in self._tracks:
+            painted = t.at(ms)
+            if t.retiring:
+                if painted.opacity and ms < t.duration:
+                    retiring.append(Track(painted, t.end, duration=t.duration - ms, retiring=True))
+                continue
+            previous.append(painted)
+            if t.duration < SLIDE and ms < t.delay + t.duration:
+                unfinished[id(painted)] = t
+        old_starts = {
+            t.end.serial: t.end
+            for t in self._tracks
+            if not t.retiring and not t.end.order and not t.end.source
+        }
+        self._prior_box = self._box_at(ms)
+        self._enter.stop()
         width = self.width() - 2 * (_BORDER + 26 + config.outline)
-        rows, count = self._queue.format(self._normal, self._italic, width, config.max_lines)
-        added = max(0, count - self._latest_count) if replacing else count
-        self._latest_count = count
-        self._shift = self._row_height * added if self._rows else 8
-        displaced = max(0, len(self._rows) + added - len(rows))
-        self._outgoing = self._rows[:displaced] if enter else []
-        previous, self._cache = self._cache, {}
-
-        ratio = self.devicePixelRatioF()
-
-        def glyphs(text, font, color, outline):
-            key = text, font.toString(), color, outline, ratio
-            self._cache[key] = previous.get(key) or _raster(text, font, color, outline, ratio)
-            return self._cache[key]
-
-        self._rows = [
-            (
-                glyphs(
-                    row.text,
-                    self._normal if row.final else self._italic,
-                    config.text_color,
-                    config.outline,
-                ),
-                row.final,
-            )
-            for row in rows
-        ]
+        metrics = QFontMetricsF(self._normal)
+        stack = self._queue.stack(config.max_lines)
+        self._shift = 0 if replacing else self._row_height
+        self._rows = []
         self._original = None
-        if config.show_original and (last := self._queue.latest) and last.original:
-            text = QFontMetricsF(self._source).elidedText(
-                last.original, Qt.TextElideMode.ElideRight, width
+        words = []
+        y = 0.0
+        widest = 0
+        if config.show_original and stack and stack[0].original:
+            small = QFontMetricsF(self._source)
+            text = small.elidedText(stack[0].original, Qt.TextElideMode.ElideRight, width)
+            self._original = text
+            words.append(
+                Word(
+                    stack[0].serial, text, 0, -self._source_height + small.ascent() + 3, 1, 0.84, 0, True
+                )
             )
-            self._original = glyphs(text, self._source, "#CCCDD5", min(2, config.outline))
-        if enter and added:
+            y -= self._source_height
+            widest = small.horizontalAdvance(text)
+
+        for age, caption in enumerate(stack):
+            scale, opacity = SLOTS[age]
+            if not opacity:
+                continue
+            lines = _wrap(caption.english, self._normal, width / scale)
+            if age and len(lines) > 1:
+                lines = [metrics.elidedText(caption.english, Qt.TextElideMode.ElideRight, width / scale)]
+            # Keep long utterances inside the actual desktop while preserving all normal wraps.
+            available = self.screen().availableGeometry().height() if self.screen() else 1080
+            reserve = sum(s for s, a in SLOTS[age + 1 : len(stack)] if a) * self._row_height
+            capacity = max(1, int((available - 126 + y - reserve) / (scale * self._row_height)))
+            if len(lines) > capacity:
+                lines = lines[-capacity:]
+                lines[0] = metrics.elidedText(
+                    "… " + lines[0], Qt.TextElideMode.ElideRight, width / scale
+                )
+            self._rows[0:0] = lines
+            y -= len(lines) * scale * self._row_height
+            order = 0
+            for line_index, line in enumerate(lines):
+                tokens = line.split()
+                widths = [metrics.horizontalAdvance(t) for t in tokens]
+                space = metrics.horizontalAdvance(" ")
+                line_width = (sum(widths) + max(0, len(tokens) - 1) * space) * scale
+                widest = max(widest, line_width)
+                x = -line_width / 2
+                # Keep an unchanged prefix at its original screen coordinates while
+                # there is room. When wrapping is unavoidable, ease into the new row.
+                first = old_starts.get(caption.serial)
+                if not age and not line_index and first and tokens and first.token == tokens[0]:
+                    x = max(-width / 2, min(first.x - widths[0] / 2, width / 2 - line_width))
+                    widest = max(widest, 2 * max(-x, x + line_width))
+                baseline = y + (line_index * self._row_height + self._baseline) * scale
+                for token, advance in zip(tokens, widths, strict=True):
+                    words.append(
+                        Word(
+                            caption.serial,
+                            token,
+                            x + advance * scale / 2,
+                            baseline,
+                            scale,
+                            opacity,
+                            order,
+                        )
+                    )
+                    order += 1
+                    x += (advance + space) * scale
+        self._box = (widest + 44 + 2 * config.outline, -y + 2 * _PAD)
+        if not previous:
+            self._prior_box = self._box
+        goal = max(self._base_height, math.ceil(self._box[1] + 2 * _BORDER + _HEADER + 32))
+        if goal > self.height() or not words:
+            anchor = self.geometry().bottom() + 1
+            self.setFixedHeight(goal)
+            self.move(self.x(), anchor - goal)
+        if words and self.screen() and not self._drag:
+            bounds = self.screen().availableGeometry()
+            top = max(bounds.top(), min(self.y(), bounds.bottom() + 1 - self.height()))
+            if self.y() != top:
+                self.move(self.x(), top)
+        if not enter:
+            self._cache.clear()
+        if enter:
+            self._tracks = transition(previous, words, stack[0].serial if stack else -1, not replacing)
+            # A revision can arrive before all the original words have appeared.
+            pending = 0
+            for t in self._tracks:
+                prior = unfinished.get(id(t.start))
+                if prior and not t.retiring and t.end.scale == prior.end.scale:
+                    t.delay = max(0, prior.delay - ms)
+                    t.duration = max(1, prior.duration - max(0, ms - prior.delay))
+                    pending = max(pending, t.delay + 40)
+                elif pending and t.duration == REVEAL and not t.retiring:
+                    t.delay += pending
+            self._tracks.extend(retiring)
+        else:
+            self._tracks = [Track(w, w) for w in words]
+        self._outgoing = [t for t in self._tracks if t.retiring]
+        ratio = self.devicePixelRatioF()
+        for t in self._tracks:
+            w = t.end
+            key = (w.token, w.source)
+            if key not in self._cache:
+                self._cache[key] = _raster(
+                    w.token,
+                    self._source if w.source else self._normal,
+                    "#D7DAE3" if w.source else config.text_color,
+                    min(2, config.outline) if w.source else config.outline,
+                    ratio,
+                )
+        if enter and self._tracks:
+            self._enter.setDuration(max(SLIDE, max(t.delay + t.duration for t in self._tracks)))
             self._enter.start()
+        else:
+            self._settle()
         self.update()
 
     def _draw_frame(self, painter: QPainter):
@@ -413,45 +560,32 @@ class Overlay(QWidget):
             )
 
     def _draw_captions(self, p: QPainter) -> QRectF:
-        config = self._config
-        fade = 1.0
-        if self._fade.state() == QAbstractAnimation.State.Running:
-            fade -= self._fade.currentValue()
-        progress = _progress(self._enter)
-        offset = (1.0 - progress) * self._shift
-        rows = self._outgoing + self._rows if progress < 1 else self._rows
-        original_height = self._source_height if self._original else 0
-        height = len(self._rows) * self._row_height + original_height + 2 * _PAD
+        ms = self._time()
+        fade = (
+            1.0 - self._fade.currentValue()
+            if self._fade.state() == QAbstractAnimation.State.Running
+            else 1.0
+        )
+        width, height = self._box_at(ms)
         bottom = self.height() - _BORDER
-        width = max(glyphs.width for glyphs, _ in rows)
-        if self._original:
-            width = max(width, self._original.width)
-        width += 44 + 2 * config.outline
         pill = QRectF((self.width() - width) / 2, bottom - height, width, height)
         p.save()
         p.setOpacity(fade)
-        p.setBrush(QColor(5, 5, 9, round(config.opacity * 2.55)))
+        p.setBrush(QColor(5, 5, 9, round(self._config.opacity * 2.55)))
         p.setPen(Qt.PenStyle.NoPen)
         p.drawRoundedRect(pill, 17, 17)
-        end = bottom - _PAD - original_height
-        # During upward motion the incoming English row slides in behind the
-        # source line. Keep its glyphs out of the Russian line's space.
-        p.setClipRect(pill.adjusted(0, 0, 0, -original_height - _PAD + 3) if original_height else pill)
-        y = end - len(rows) * self._row_height + self._baseline + offset
-        for index, (glyphs, final) in enumerate(rows):
-            opacity = 1 if final else 0.76
-            if index < len(rows) - len(self._rows):
-                opacity *= 1 - progress
-            elif index >= len(rows) - self._latest_count:
-                opacity *= progress
-            p.setOpacity(fade * opacity)
-            glyphs.draw(p, self.width() / 2, y)
-            y += self._row_height
-        if self._original:
-            p.setClipRect(pill)
-            p.setOpacity(fade * progress)
-            y = end + 3 + QFontMetricsF(self._source).ascent()
-            self._original.draw(p, self.width() / 2, y)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        # Use the full transparent window for ascending words, never clip to the pill.
+        for track in self._tracks:
+            word = track.at(ms)
+            if word.opacity <= 0:
+                continue
+            p.save()
+            p.setOpacity(fade * word.opacity)
+            p.translate(self.width() / 2 + word.x, bottom - _PAD + word.y)
+            p.scale(word.scale, word.scale)
+            self._cache[word.token, word.source].draw(p, 0, 0)
+            p.restore()
         p.restore()
         return pill
 
@@ -460,7 +594,7 @@ class Overlay(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             if not self._config.locked:
                 self._draw_frame(painter)
-            pill = self._draw_captions(painter) if self._rows else None
+            pill = self._draw_captions(painter) if self._tracks else None
             if self._config.show_dot and self._status in _STATUS:
                 painter.setBrush(QColor(_STATUS[self._status]))
                 painter.setPen(QPen(QColor(10, 10, 14, 165), 2))

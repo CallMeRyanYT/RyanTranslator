@@ -1,0 +1,329 @@
+"""Voice setup, explicit recording and local-by-default test playback."""
+
+from copy import deepcopy
+from threading import Event
+
+from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QCheckBox, QFileDialog, QLineEdit, QSlider
+
+from ryantranslator.core.hotkeys import HOLD
+from ryantranslator.voice_mic import router
+from ryantranslator.voice_mic.service import VoiceService, background
+from ryantranslator.voice_mic.tts import read_audio, save_sample
+
+from .preferences import combo, field
+from .widgets import LevelMeter, button, card, label, page, row
+
+
+class Studio(QObject):
+    scanned = Signal(object, object, str)
+    done = Signal(str)
+
+    def __init__(self, stack, dashboard):
+        super().__init__(dashboard)
+        self.dashboard = dashboard
+        self.cfg = dashboard.cfg
+        self.service = VoiceService(dashboard.pool)
+        self.voices = self.service.voices
+        self.busy = None
+        self.starting = False
+        layout = page(stack)
+        cable = card(layout)
+        self.banner = label("Checking VB-Cable…", "status")
+        self.refresh = button("Refresh", self.scan, "reload", "quiet")
+        self.download = button(
+            "Get VB-Cable",
+            lambda: QDesktopServices.openUrl(QUrl("https://vb-audio.com/Cable/")),
+            "export",
+        )
+        cable.addLayout(row(self.banner, None, self.download, self.refresh))
+        self.setup = label(
+            "1   Install VB-Cable and restart Windows.     2   Select CABLE Input here.\n"
+            "3   In Discord → Voice & Video, set the input device to CABLE Output.",
+            "sub",
+            True,
+        )
+        cable.addWidget(self.setup)
+        self.status = label(
+            "Mic is off. Your normal voice passes through only while Virtual Mic is on.", "sub", True
+        )
+        cable.addWidget(self.status)
+        controls = card(layout)
+        self.switch = button("Enable virtual mic", self.toggle, "mic", "primary")
+        controls.addLayout(row(label("Push to translate", "title"), None, self.switch))
+        self.mic = combo([])
+        self.cable = combo([])
+        self.key = combo([(key, key) for key in HOLD])
+        self.voice = combo(
+            [
+                ("My voice  ·  Qwen3-TTS  /  Silero until a profile is built", "clone"),
+                ("Silero  ·  Aidar  /  offline CPU", "silero"),
+                ("Dmitry  ·  Edge online", "dmitry"),
+                ("Svetlana  ·  Edge online", "svetlana"),
+            ]
+        )
+        self.key.setCurrentIndex(max(0, self.key.findData(self.cfg.ptt_key)))
+        self.voice.setCurrentIndex(max(0, self.voice.findData(self.cfg.voice)))
+        for widget, title, key in [
+            (self.mic, "Real microphone", "mic_name"),
+            (self.cable, "Virtual output", "cable_name"),
+            (self.key, "Hold to translate", "ptt_key"),
+            (self.voice, "Russian voice", "voice"),
+        ]:
+            field(controls, title, widget)
+            widget.activated.connect(
+                lambda _, widget=widget, key=key: self._change(key, widget.currentData())
+            )
+        self.meter = LevelMeter()
+        self.meter.setAccessibleName("Microphone level")
+        field(controls, "Mic level", self.meter)
+        volume = QSlider(Qt.Orientation.Horizontal)
+        volume.setRange(0, 70)
+        volume.setValue(self.cfg.sidetone)
+        self.percent = label(f"{self.cfg.sidetone}%", "value")
+        self.percent.setFixedWidth(42)
+        volume.valueChanged.connect(self._volume)
+        field(controls, "Local sidetone", volume, self.percent)
+        toggles = []
+        for key, title in (
+            ("normalize_voice", "Match volume"),
+            ("mute_processing", "Mute while translating"),
+            ("offload_tts", "Offload idle voice model"),
+        ):
+            control = QCheckBox(title)
+            control.setChecked(getattr(self.cfg, key))
+            control.toggled.connect(lambda value, key=key: self._change(key, value))
+            toggles.append(control)
+        controls.addLayout(row(*toggles, None))
+        self.settings = [self.mic, self.cable, self.key, self.voice, *toggles]
+        controls.addWidget(
+            label(
+                "Hold the key to mute the cable and record English. Release to speak Russian. Esc cancels. "
+                "Edge voices send Russian text to Microsoft. Use headphones for cues and monitoring.",
+                "sub",
+                True,
+            )
+        )
+
+        profile = card(layout)
+        self.profile = label("", "chip")
+        profile.addLayout(row(label("My voice", "title"), None, self.profile))
+        profile.addWidget(
+            label(
+                "Record your own voice in a quiet room or import a 5–15 s WAV. Read this script at a natural pace, "
+                "or replace it with the exact words you recorded in English or Russian.",
+                "sub",
+                True,
+            )
+        )
+        self.script = QLineEdit(
+            "Hey, can you hear me? I’m playing with friends tonight. Give me a second, I’ll meet you by the bridge."
+        )
+        self.script.setPlaceholderText("Enter the exact English or Russian words in the sample")
+        self.script.setAccessibleName("Words in the reference sample")
+        self.script.setMaxLength(500)
+        profile.addWidget(self.script)
+        self.record = button("Record my voice (10 s)", lambda: self._work("record"), "mic")
+        self.load = button("Import WAV", self._import)
+        self.play = button("Play sample", lambda: self._work("play"), "play")
+        self.build = button("Build voice profile", lambda: self._work("build"), "chip")
+        profile.addLayout(row(self.record, self.load, self.play, None, self.build))
+        self.consent = label(
+            "Sample and voice prompt stay in AppData. The first local setup downloads PyTorch and speech models.",
+            "sub",
+            True,
+        )
+        profile.addWidget(self.consent)
+
+        tester = card(layout)
+        self.route = QCheckBox("Send test to VC")
+        tester.addLayout(row(label("Live tester", "title"), None, self.route))
+        self.text = QLineEdit()
+        self.text.setMaxLength(280)
+        self.text.setPlaceholderText("Type an English sentence to hear it in Russian…")
+        self.test = button("Test Russian in my voice", lambda: self._work("test"), "play", "primary")
+        tester.addLayout(row(self.text, self.test))
+        self.message = label("Tests play in your headphones by default.", "sub", True)
+        self.cancel = button("Cancel", self._cancel)
+        tester.addLayout(row(self.message, None, self.cancel))
+        layout.addStretch()
+        self.service.hud.connect(dashboard.voice_hud.present)
+        self.service.live.connect(self._live)
+        self.service.ended.connect(self._ended)
+        self.service.status.connect(self._status)
+        self.service.level.connect(self.meter.set_level)
+        self.scanned.connect(self._devices)
+        self.done.connect(self._done)
+        self._sync()
+
+    def _status(self, text):
+        self.status.setText(text)
+        self.message.setText(text)
+
+    def _volume(self, value):
+        self.service.sidetone = value
+        self.percent.setText(f"{value}%")
+        self._change("sidetone", value)
+
+    def _change(self, key, value):
+        setattr(self.cfg, key, value)
+        self.dashboard.save_timer.start()
+        self._sync()
+
+    def scan(self):
+        self.refresh.setEnabled(False)
+
+        def work():
+            try:
+                mics, cables, _ = router.devices()
+                self.scanned.emit(mics, cables, "")
+            except Exception as exc:
+                self.scanned.emit({}, {}, str(exc))
+
+        background(work)
+
+    def _devices(self, mics, cables, error):
+        self.refresh.setEnabled(True)
+        self.banner.setText(error or ("VB-Cable ready" if cables else "VB-Cable required for Discord"))
+        self.download.setVisible(not bool(cables))
+        self.setup.setVisible(not bool(cables))
+        for box, items, name in [
+            (self.mic, mics, self.cfg.mic_name),
+            (self.cable, cables, self.cfg.cable_name),
+        ]:
+            box.clear()
+            for title in items:
+                box.addItem(title, title)
+            if name and name not in items:
+                box.addItem(name + " (disconnected)", name)
+            if name:
+                box.setCurrentIndex(box.findData(name))
+            if not box.count():
+                box.addItem("No device found", "")
+
+    def toggle(self):
+        if self.service.enabled or self.starting:
+            self.service.disable()
+        elif self.busy is None:
+            self.starting = True
+            self._sync()
+            self.service.start(self.cfg)
+
+    def _live(self, live):
+        self.starting = False
+        if not live:
+            self.route.setChecked(False)
+            self.meter.reset()
+        self._sync()
+        self.dashboard._sync_controls()
+
+    def _ended(self):
+        if not self.dashboard.closing and not self.service.enabled:
+            if self.service.was_live:
+                self._status("Virtual mic off")
+            else:
+                self.dashboard._navigate(4)
+            if self.dashboard.interactive:
+                self.dashboard.voice_hud.present(self.status.text(), False, 3000)
+
+    def _sync(self):
+        live = self.service.enabled
+        free = self.busy is None
+        off = not live and not self.starting
+        for widget in self.settings:
+            widget.setEnabled(off and free)
+        self.switch.setText(
+            "Disable virtual mic" if live else "Connecting…" if self.starting else "Enable virtual mic"
+        )
+        self.switch.setEnabled(free or live)
+        self.profile.setText("Profile ready" if self.voices.profile.exists() else "No profile")
+        self.route.setEnabled(live)
+        self.record.setEnabled(free and off)
+        self.load.setEnabled(free and off)
+        self.script.setEnabled(free)
+        self.play.setEnabled(free and self.voices.sample.exists())
+        self.build.setEnabled(free and off and self.voices.sample.exists())
+        self.test.setEnabled(free)
+        self.test.setText(
+            "Test Russian in my voice" if self.cfg.voice == "clone" else "Test Russian voice"
+        )
+        self.cancel.setVisible(not free or live)
+
+    def _cancel(self):
+        if self.busy:
+            self.busy.set()
+        self.service.gate.cancel()
+        self.dashboard.voice_hud.present("")
+
+    def _import(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self.dashboard, "Import your recording", "", "WAV recording (*.wav)"
+        )
+        if path:
+            self._work("import", path)
+
+    def _work(self, action, path=None):
+        if self.busy is not None:
+            return
+        text = self.text.text().strip()
+        script = self.script.text().strip()
+        if action == "test":
+            if not text:
+                self.text.setFocus()
+                return
+            if self.route.isChecked():
+                try:
+                    self.service.send_test(text)
+                except Exception as exc:
+                    self._status(str(exc))
+                return
+        stop = self.busy = Event()
+        cfg = deepcopy(self.cfg)
+        self._sync()
+        self.dashboard._sync_controls()
+        self._status("Preparing…")
+
+        def work():
+            try:
+                message = "Done"
+                if action in ("record", "import"):
+                    audio = (
+                        router.record(cfg.mic_name, self.service.progress, stop)
+                        if action == "record"
+                        else read_audio(path)
+                    )
+                    if not stop.is_set():
+                        save_sample(self.voices.sample, audio, 48000)
+                    message = (
+                        "Imported. Enter the exact words in the recording, then build the profile."
+                        if action == "import"
+                        else "Sample saved. Check the script before building the profile."
+                    )
+                elif action == "play":
+                    router.monitor(read_audio(self.voices.sample), stop)
+                elif action == "build":
+                    self.voices.build(script, cfg.offload_tts, self.service.progress, stop)
+                    message = f"Profile built with {self.voices.backend}."
+                elif action == "test":
+                    audio, ru, _ = self.service.translate(cfg, stop, None, text)
+                    message = f"{self.voices.backend}  ·  {ru}"
+                    self.service.status.emit(message)
+                    router.monitor(audio, stop)
+            except Exception as exc:
+                message = str(exc) or type(exc).__name__
+            self.done.emit("Cancelled" if stop.is_set() else message)
+
+        background(work)
+
+    def _done(self, message):
+        self.busy = None
+        if message.startswith("Imported"):
+            self.script.clear()
+        self._status(message)
+        self._sync()
+        self.dashboard._sync_controls()
+
+    def close(self):
+        self._cancel()
+        self.service.close()

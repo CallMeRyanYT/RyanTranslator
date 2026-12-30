@@ -2,6 +2,7 @@ import ctypes
 import time
 from ctypes import wintypes
 from threading import Event
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -9,8 +10,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from ryantranslator import ai, audio
+from ryantranslator.ai import engine as inference
 from ryantranslator.config import Config
-from ryantranslator.core.hotkeys import Hotkeys
+from ryantranslator.core.hotkeys import MASTER, Hotkeys
 from ryantranslator.ui.dashboard import Dashboard
 
 
@@ -55,10 +57,9 @@ def test_tab_selection_and_safe_device_restore(dashboard):
     prefs.mode.setCurrentIndex(1)
     assert prefs.process_box.isEnabled()
     prefs.preset.setCurrentIndex(2)
-    prefs.direct.click()
-    assert w.cfg.use_direct and not prefs.translator.isEnabled()
+    assert w.cfg.preset == "large-v3-turbo" and prefs.translator.isEnabled()
     prefs.preset.setCurrentIndex(0)
-    assert not w.cfg.use_direct and prefs.translator.isEnabled()
+    assert w.cfg.preset == "large-v3-russian"
     prefs.source.setCurrentIndex(1)
     assert prefs.hide_english.isEnabled()
     assert w.cfg.source == "auto"
@@ -73,13 +74,18 @@ def test_final_only_transcript_and_clean_shutdown(dashboard, monkeypatch):
     class Engine:
         device = "CPU"
 
-        def __init__(self, *args):
-            self.stop = args[-1]
-            args[-2]("Loaded", 100)
+        def __init__(self, cfg, progress, stop, glossary):
+            self.config = cfg
+            self.translator = Mock()
+            self.speech = Mock()
+            progress("Loaded", 100)
 
-        def recognize(self, samples, final):
+        def decode(self, samples, final, stop):
             if final:
                 allow_final.wait(3)
+            return ("Привет!", "ru", 21)
+
+        def translate(self, utterance, final, stop):
             return ai.Result("Hello!" if final else "Hel", "Привет!", "ru", 21, 14, True)
 
         def close(self):
@@ -104,7 +110,7 @@ def test_final_only_transcript_and_clean_shutdown(dashboard, monkeypatch):
         receive(frame)
         stop.wait(5)
 
-    monkeypatch.setattr(ai, "Engine", Engine)
+    monkeypatch.setattr(inference, "Engine", Engine)
     monkeypatch.setattr(audio, "Segmenter", Segmenter)
     monkeypatch.setattr(audio, "capture", capture)
     w.action.click()
@@ -115,16 +121,18 @@ def test_final_only_transcript_and_clean_shutdown(dashboard, monkeypatch):
     allow_final.set()
     wait_for(lambda: w.history.count() == 1)
     assert "Hello!\nПривет!" in w.history.export()
-    w.pause_button.click()
-    assert job.paused.is_set()
-    w.pause_button.click()
-    assert not job.paused.is_set()
-    w._caption(job.generation - 1, ai.Result("Late speech", "", "ru", 1, 1, True), True)
+    assert "(Russian) Hello!" in w.history.export()
+    w._caption(job.generation - 1, 1, ai.Result("Late speech", "", "ru", 1, 1, True), "final")
     assert w.history.count() == 1
     w.action.click()
+    assert job.stop.is_set()
+    assert w.overlay._queue.latest is None and w.meter.value == 0
     wait_for(lambda: w.session is None)
     job.thread.join(1)
-    assert closed.is_set() and not job.thread.is_alive()
+    assert not closed.is_set() and not job.thread.is_alive()
+    assert w.pool.users == 0
+    w.unload_setting(True)
+    wait_for(closed.is_set)
     assert not any(thread.is_alive() for thread in job._workers)
     w.clear_button.click()
     assert not w.history.count() and not w.export_button.isEnabled()
@@ -136,12 +144,13 @@ def test_hotkey_dispatch_and_unregister(dashboard):
         QApplication.instance(), dashboard, (lambda: calls.append(1), lambda: None, lambda: None)
     )
     try:
-        if ord("T") not in keys.bound:
-            pytest.skip("Ctrl+Shift+T already in use")
+        # Running v1 may own Ctrl+Shift+T. Exercise master dispatch independently.
+        registered = keys.set_master("Ctrl+Shift+F22", lambda: calls.append(1))
+        assert registered or ord("T") in keys.bound
         msg = wintypes.MSG()
         msg.hWnd = int(dashboard.winId())
         msg.message = 0x0312
-        msg.wParam = ord("T")
+        msg.wParam = MASTER if registered else ord("T")
         assert keys.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(msg)) == (True, 0)
         assert calls == [1]
     finally:

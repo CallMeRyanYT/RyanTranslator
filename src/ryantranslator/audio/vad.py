@@ -1,5 +1,6 @@
 """Streaming Silero v6 with hysteresis, short pre-roll and bounded utterances."""
 
+import math
 from collections import deque
 from dataclasses import dataclass
 from importlib.util import find_spec
@@ -14,6 +15,7 @@ _PARTIAL_FRAMES = round(1000 / _FRAME_MS)
 _MAX_FRAMES = round(7000 / _FRAME_MS)
 _MIN_SPEECH = 4  # 128 ms. A single click should never trigger inference.
 _PAD = 5
+_PRE = math.ceil(350 / _FRAME_MS)
 
 
 class Silero:
@@ -63,7 +65,7 @@ class Segmenter:
         self.silence_ms = silence_ms
         self._vad = Silero()
         self._id = 0
-        self._pre: deque[np.ndarray] = deque(maxlen=_PAD)
+        self._pre: deque[np.ndarray] = deque(maxlen=_PRE)
         self._active: list[np.ndarray] = []
         self._quiet = self._speech = self._elapsed = 0
 
@@ -92,7 +94,9 @@ class Segmenter:
         else:
             self._quiet += 1
 
-        if self._quiet * _FRAME_MS >= self.silence_ms or len(self._active) >= _MAX_FRAMES:
+        # Near the hard cap prefer a breath over splitting a rapid sentence mid-word.
+        breath = len(self._active) * _FRAME_MS >= 6000 and self._quiet >= _PAD
+        if breath or self._quiet * _FRAME_MS >= self.silence_ms or len(self._active) >= _MAX_FRAMES:
             return self.flush()
         # Avoid putting a nearly identical interim ahead of a final on slower CPUs.
         closing = (
@@ -110,7 +114,7 @@ class Segmenter:
             end = len(self._active) - max(0, self._quiet - _PAD)
             result.append(Utterance(self._id, np.concatenate(self._active[:end]), True))
         if self._quiet:
-            self._pre.extend(self._active[-min(self._quiet, _PAD) :])
+            self._pre.extend(self._active[-min(self._quiet, _PRE) :])
         self._active.clear()
         self._quiet = self._speech = self._elapsed = 0
         return result

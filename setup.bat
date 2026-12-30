@@ -12,7 +12,18 @@ set "PY=.venv\Scripts\python.exe"
 set "PYTHONPATH=%CD%\src"
 "%PY%" -c "import sys; assert sys.version_info >= (3,11) and sys.maxsize > 2**32, 'Python 3.11+ x64 is required'" || exit /b 1
 "%PY%" -m pip install --upgrade pip || exit /b 1
-"%PY%" -m pip install -r requirements-dev.txt || exit /b 1
+"%PY%" -m pip install -r requirements-dev.txt
+if errorlevel 1 (
+  echo Retrying with CPU llama.cpp.
+  "%PY%" -c "from pathlib import Path;Path('.venv/requirements.txt').write_text(''.join(x for x in Path('requirements.txt').read_text().splitlines(True) if not x.startswith('llama-cpp-python')))" || exit /b 1
+  "%PY%" -m pip install -r .venv\requirements.txt -r requirements-llama-cpu.txt pytest==8.4.2 ruff==0.14.10 pyinstaller==6.17.0 || exit /b 1
+)
+"%PY%" tools\cpu_backend.py
+if errorlevel 1 echo CPU-only llama.cpp library unavailable. Local OPUS remains available.
+if /i "%~1"=="--voice" (
+  "%PY%" -m ryantranslator.voice_mic.runtime
+  if errorlevel 1 echo Optional PyTorch and qwen-tts installation failed. Voice Studio will retry on first use.
+)
 "%PY%" -m pip install -r requirements-cuda.txt
 if errorlevel 1 echo CUDA libraries unavailable. CPU mode remains available.
 "%PY%" -m pip check || exit /b 1

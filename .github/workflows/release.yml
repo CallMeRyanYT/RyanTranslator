@@ -16,10 +16,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           architecture: x64
@@ -51,13 +51,14 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: RyanTranslator ${{ steps.version.outputs.tag }}
+          name: RyanTranslator ${{ steps.version.outputs.tag }} — Full-Power Cinema & Voice Edition
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |
             Download the win64 ZIP, extract the whole folder, and run RyanTranslator.exe.
-            The app downloads models and any required NVIDIA libraries on first launch.
-            Audio stays local. Choose **100% Local Offline** to keep transcript text local too.
+            Quit v1 from the tray first. Press **F9** for Russian-to-English subtitles with animated word reveals and a fading history stack.
+            Local Qwen3 and Russian speech models download on first use. Choose **Voice Studio** to set up a local voice profile and VB-Cable for Discord. Hold **Right Alt** to translate your English, or press **Esc** to cancel.
+            Web translation, remote endpoints and Edge voices send text to the chosen service. Voice cloning and local translation run on your PC.
           files: |
             dist/RyanTranslator-${{ steps.version.outputs.tag }}-win64.zip
             dist/SHA256SUMS.txt

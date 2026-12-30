@@ -4,12 +4,13 @@ import logging
 import time
 from collections import deque
 from copy import deepcopy
+from queue import Empty, Queue
 from threading import Condition, Event, Lock, Thread
 
 from PySide6.QtCore import QObject, Signal
 
-from ryantranslator.config import Config, data_dir
-from ryantranslator.core.runtime import prepare_runtime
+from ryantranslator.ai import EnginePool
+from ryantranslator.config import Config
 
 
 class SpeechQueue:
@@ -21,8 +22,12 @@ class SpeechQueue:
 
     def put(self, generation, item):
         with self._ready:
-            if self._items and self._items[-1][1].id == item.id:
-                self._items.pop()
+            if self._items and self._items[-1][0] == generation:
+                last = self._items[-1][1]
+                if item.id < last.id or (item.id == last.id and last.final):
+                    return
+                if item.id == last.id:
+                    self._items.pop()
             if not item.final and len(self._items) == self._items.maxlen:
                 return
             self._items.append((generation, item))
@@ -46,30 +51,23 @@ class Session(QObject):
     status = Signal(str)
     level = Signal(float)
     translating = Signal(bool)
-    caption = Signal(int, object, bool)
+    caption = Signal(int, int, object, str)
     failed = Signal(str)
     finished = Signal()
 
-    def __init__(self, config: Config, prepare_only: bool = False):
+    def __init__(self, config: Config, prepare_only: bool = False, pool=None):
         super().__init__()
         self.config = deepcopy(config)
         self.prepare_only = prepare_only
         self.stop = Event()
-        self.paused = Event()
+        self.pool = pool or EnginePool()
+        self._finals = Queue(maxsize=8)
         self.generation = 0
         self._queue = SpeechQueue()
         self._ring = None
         self._workers = []
         self._stream_lock = Lock()
         self.thread = Thread(target=self._run, name="inference", daemon=True)
-
-    def set_paused(self, paused: bool):
-        with self._stream_lock:
-            self._reset_stream()
-            if paused:
-                self.paused.set()
-            else:
-                self.paused.clear()
 
     def _reset_stream(self):
         self.generation += 1
@@ -84,53 +82,48 @@ class Session(QObject):
     def _run(self):
         engine = None
         try:
-            prepare_runtime(self.progress.emit, self.stop)
-            from ryantranslator.ai import Engine, detect_device, setup_cuda
-            from ryantranslator.ai.models import prepare_models
-
-            setup_cuda()
-            cfg = self.config
-            if self.prepare_only:
-                prepare_models(
-                    data_dir() / "models", cfg.preset, cfg.use_direct, self.progress.emit, self.stop
-                )
-                self.device.emit(detect_device())
-                self.progress.emit("Models ready", 100)
-                return
-
             from ryantranslator import audio
 
-            engine = Engine(
-                data_dir() / "models",
-                cfg.preset,
-                cfg.translator,
-                cfg.source,
-                cfg.hide_english,
-                cfg.use_direct,
-                self.progress.emit,
-                self.stop,
-            )
-            if self.stop.is_set():
-                return
+            engine = self.pool.acquire(self.config, self.progress.emit, self.stop)
             self.device.emit(engine.device)
+            self.progress.emit("Speech ready", 100)
+            if self.prepare_only or self.stop.is_set():
+                return
+            self._engine = engine
+            engine.speech.reset()
+            engine.translator.context.clear()
             self._ring = audio.AudioRing()
-            for target in (self._segment, self._capture):
+            for target in (self._segment, self._capture, self._translate):
                 worker = Thread(target=self._guarded, args=(target,), name=target.__name__, daemon=True)
                 worker.start()
                 self._workers.append(worker)
             while not self.stop.is_set():
                 entry = self._queue.take()
-                if not entry or self.paused.is_set():
+                if not entry:
                     continue
                 generation, item = entry
                 if generation != self.generation or self.stop.is_set():
                     continue
                 self.translating.emit(True)
-                result = engine.recognize(item.audio, item.final)
+                utterance = engine.decode(item.audio, item.final, self.stop)
+                result = None
+                if utterance and utterance[1] in ("ru", "en"):
+                    result = engine.translate(utterance, False, self.stop)
                 self.translating.emit(False)
-                if not self.stop.is_set() and generation == self.generation:
-                    self.device.emit(engine.device)
-                    self.caption.emit(generation, result, item.final)
+                if self.stop.is_set() or generation != self.generation:
+                    continue
+                self.device.emit(engine.device)
+                self.caption.emit(generation, item.id, result, "pending" if item.final else "interim")
+                if utterance and item.final:
+                    # A slow translator must never build an unbounded speech backlog.
+                    from queue import Full
+
+                    while not self.stop.is_set():
+                        try:
+                            self._finals.put((generation, item.id, utterance, result), timeout=0.1)
+                            break
+                        except Full:
+                            pass
         except Exception as exc:
             self._error(exc)
         finally:
@@ -139,10 +132,27 @@ class Session(QObject):
                 worker.join()
             try:
                 if engine is not None:
-                    engine.close()
+                    self.pool.release(self.config.unload_on_pause and not self.prepare_only)
             except Exception:
                 logging.exception("Failed to unload speech model")
             self.finished.emit()
+
+    def _translate(self):
+        while not self.stop.is_set():
+            try:
+                generation, serial, utterance, preview = self._finals.get(timeout=0.1)
+            except Empty:
+                continue
+            if generation != self.generation:
+                continue
+            engine = self._engine
+            if preview and (self.config.translator == "offline" or self._finals.qsize() > 2):
+                result = preview
+                engine.translator.remember(result.original, result.english)
+            else:
+                result = engine.translate(utterance, True, self.stop) or preview
+            if not self.stop.is_set() and generation == self.generation:
+                self.caption.emit(generation, serial, result, "final")
 
     def _guarded(self, target):
         try:
@@ -164,7 +174,7 @@ class Session(QObject):
         def receive(chunk):
             nonlocal last
             with self._stream_lock:
-                if self.paused.is_set() or self.stop.is_set():
+                if self.stop.is_set():
                     return
                 self._ring.write(chunk)
             now = time.monotonic()
@@ -194,16 +204,19 @@ class Session(QObject):
 
     def _segment(self):
         from ryantranslator.audio import Segmenter
+        from ryantranslator.audio.processor import SpeechProcessor
 
+        processor = SpeechProcessor()
         detector = Segmenter(self.config.threshold, self.config.silence_ms)
         generation = self.generation
         while not self.stop.is_set():
             if generation != self.generation:
                 generation = self.generation
                 detector.reset()
+                processor.reset()
             frame = self._ring.read(timeout=0.1)
             if generation != self.generation:
                 continue
-            if frame is not None and not self.paused.is_set():
-                for item in detector.feed(frame):
+            if frame is not None:
+                for item in detector.feed(processor.process(frame)):
                     self._queue.put(generation, item)

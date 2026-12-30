@@ -35,15 +35,30 @@ def configure_logging():
 
 def self_test(window, wav: Path | None):
     """Exercise frozen imports and native extensions without opening audio devices."""
+    import edge_tts
     import numpy as np
     import sentencepiece
+    import sounddevice
     from deep_translator import GoogleTranslator
     from faster_whisper import WhisperModel
 
     from ryantranslator.ai import detect_device
+    from ryantranslator.ai.translator import cpu_backend
     from ryantranslator.audio import Segmenter
     from ryantranslator.audio.signal import Resampler
+    from ryantranslator.ui.hud import tray_icon
+    from ryantranslator.voice_mic import tts
 
+    if getattr(sys, "frozen", False):
+        cpu_backend()
+        import llama_cpp
+
+        os.environ.pop("LLAMA_CPP_LIB_PATH", None)
+        os.environ.pop("MTMD_CPP_LIB", None)
+        if not llama_cpp.Llama or not Path(tts.__file__).with_name("worker.py").is_file():
+            raise RuntimeError("Missing native model components")
+    if tray_icon(True).isNull() or not (edge_tts.Communicate and sounddevice.Stream):
+        raise RuntimeError("Missing voice or tray components")
     if not (WhisperModel and sentencepiece.SentencePieceProcessor and GoogleTranslator):
         raise RuntimeError("AI libraries missing")
     detector = Segmenter()
@@ -51,10 +66,26 @@ def self_test(window, wav: Path | None):
     Resampler(48000, 2).convert(bytes(4800 * 4))
     window.preview()
     window.overlay.hide()
-    if window.windowIcon().isNull() or window.stack.count() != 4:
+    if window.windowIcon().isNull() or window.stack.count() != 6:
         raise RuntimeError("Dashboard resources missing")
     device = detect_device()
     logging.info("Self-test passed on %s", device)
+    if "--voice" in sys.argv:
+        from threading import Event
+
+        voices = tts.Voices()
+        try:
+            audio = voices.synthesize(
+                "Проверка звука.",
+                Config(voice="silero"),
+                lambda text, percent: logging.info("%s %d%%", text, percent),
+                Event(),
+            )
+            if len(audio) < 4800 or not np.isfinite(audio).all() or not np.any(audio):
+                raise RuntimeError("Voice engine returned empty audio")
+            logging.info("Voice test passed on %s", voices.backend)
+        finally:
+            voices.close()
     if wav:
         import wave
         from threading import Event
@@ -66,22 +97,24 @@ def self_test(window, wav: Path | None):
             if (reader.getframerate(), reader.getnchannels(), reader.getsampwidth()) != (16000, 1, 2):
                 raise ValueError("Supply 16 kHz mono PCM16 WAV for the speech test")
             audio = np.frombuffer(reader.readframes(16000 * 7), dtype="<i2").astype(np.float32) / 32768
-        model = Engine(
-            data_dir() / "models",
-            "large-v3-turbo",
-            "offline",
-            "ru",
-            True,
-            False,
-            lambda text, percent: logging.info("%s %d%%", text, percent),
-            Event(),
-        )
+        stop = Event()
+        cfg = Config(translator="local" if "--local" in sys.argv else "offline")
+        model = Engine(cfg, lambda text, percent: logging.info("%s %d%%", text, percent), stop)
         try:
+            if cfg.translator == "local":
+                qwen = model.translator.qwen
+                while qwen.loading:
+                    stop.wait(0.1)
+                if not qwen.ready:
+                    raise RuntimeError(qwen.status)
+                logging.info("Local model loaded: %s", qwen.status)
             for _ in range(2):
                 start = perf_counter()
-                result = model.recognize(audio, True)
+                result = model.recognize(audio, True, stop)
                 if not result or not result.original:
                     raise RuntimeError("No usable caption detected in test WAV")
+                if cfg.translator == "local" and not result.backend.startswith("Qwen3"):
+                    raise RuntimeError("Local LLM test fell back to another provider")
                 logging.info(
                     "Speech test passed on %s in %d ms (STT %d, TR %d)",
                     model.device,
@@ -116,7 +149,8 @@ def main() -> int:
     app.setStyleSheet(STYLE)
     if diagnostic:
         self_test(
-            Dashboard(Config(), interactive=False), Path(sys.argv[2]) if len(sys.argv) > 2 else None
+            Dashboard(Config(), interactive=False),
+            Path(sys.argv[2]) if len(sys.argv) > 2 and not sys.argv[2].startswith("--") else None,
         )
         return 0
 
@@ -144,5 +178,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf8")
     freeze_support()
     sys.exit(main())

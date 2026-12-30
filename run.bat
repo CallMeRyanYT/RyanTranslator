@@ -7,4 +7,6 @@ if not exist ".venv\Scripts\pythonw.exe" (
   exit /b 1
 )
 set "PYTHONPATH=%CD%\src"
+set "PYTHONUTF8=1"
+set "TOKENIZERS_PARALLELISM=false"
 start "" ".venv\Scripts\pythonw.exe" -m ryantranslator
