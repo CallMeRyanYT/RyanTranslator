@@ -391,6 +391,9 @@ class Preferences(QObject):
                 self._bind(QCheckBox("Show status dot"), "show_dot", True),
             )
         )
+        text.addWidget(
+            self._bind(QCheckBox("Show live draft previews while speaking"), "live_drafts", True)
+        )
         layout.addStretch()
 
     def _show_color(self):

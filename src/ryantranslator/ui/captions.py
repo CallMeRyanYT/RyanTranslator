@@ -83,14 +83,26 @@ class SubtitleQueue:
 
     def refine(self, utterance, english, original):
         """Replace only the originating preview, even after it moved into history."""
+        english = " ".join(english.split())
+        original = " ".join(original.split())
+        if not english:
+            return False
         for i, caption in enumerate(self._finals):
             if caption.utterance == utterance:
-                if caption.english == english:
+                if caption.english == english and caption.original == original:
                     return False
                 self._finals[i] = Caption(
-                    " ".join(english.split()), original, True, caption.serial, caption.touched, utterance
+                    english, original, True, caption.serial, caption.touched, utterance
                 )
                 return True
+        if self.partial is not None and self.partial.utterance == utterance:
+            caption = self.partial
+            if caption.english == english and caption.original == original:
+                return False
+            self.partial = Caption(
+                english, original, False, caption.serial, caption.touched, utterance
+            )
+            return True
         return False
 
     def stack(self, limit: int) -> list[Caption]:

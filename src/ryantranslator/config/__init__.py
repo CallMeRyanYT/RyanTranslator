@@ -24,10 +24,11 @@ class OverlayConfig:
     text_color: str = "#FFFFFF"
     outline: int = 3
     opacity: int = 55
-    max_lines: int = 4
+    max_lines: int = 2
     fade_seconds: float = 7
     show_original: bool = False
     show_dot: bool = False
+    live_drafts: bool = False
 
 
 @dataclass
@@ -47,7 +48,7 @@ class Config:
     unload_on_pause: bool = False
     web_fallback: bool = False
     auto_check_updates: bool = True
-    settings_version: int = 3
+    settings_version: int = 4
     endpoint: str = "http://127.0.0.1:11434/v1"
     endpoint_model: str = "qwen3:4b"
     ptt_key: str = "Right Alt"
@@ -106,8 +107,8 @@ class Config:
         if isinstance(raw, dict):
             raw = dict(raw)
             version = raw.get("settings_version", 1)
-            if not isinstance(version, int) or version < 3:
-                # Upgrade older slow defaults (v1/v2) to the ultra-low-latency v3 stack
+            if not isinstance(version, int) or version < 4:
+                # Upgrade older defaults to the ultra-low-latency, smooth-subtitle stack
                 # while respecting explicit custom/offline choices.
                 if raw.get("preset") == "large-v3-russian":
                     raw.pop("preset", None)
@@ -117,13 +118,14 @@ class Config:
                     raw.pop("voice", None)
                 if raw.get("silence_ms") == 450:
                     raw.pop("silence_ms", None)
-                if "settings_version" not in raw and isinstance(raw.get("overlay"), dict):
+                if isinstance(raw.get("overlay"), dict):
                     overlay = dict(raw["overlay"])
-                    for k, default in (("max_lines", 2), ("fade_seconds", 6)):
-                        if overlay.get(k) == default:
-                            overlay.pop(k, None)
+                    if overlay.get("max_lines") == 4:
+                        overlay.pop("max_lines", None)
+                    if "settings_version" not in raw and overlay.get("fade_seconds") == 6:
+                        overlay.pop("fade_seconds", None)
                     raw["overlay"] = overlay
-                raw["settings_version"] = 3
+                raw["settings_version"] = 4
             _restore(cfg, raw)
             if isinstance(raw.get("overlay"), dict):
                 _restore(cfg.overlay, raw["overlay"])

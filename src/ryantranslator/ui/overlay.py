@@ -347,9 +347,14 @@ class Overlay(QWidget):
             self._schedule_expiry()
             self._layout(enter=True, replacing=replacing)
 
-    def refine(self, utterance, english, original):
+    def refine(self, utterance, english, original) -> bool:
         if self._queue.refine(utterance, english, original):
+            self._fade.stop()
+            self._silence.start()
+            self._schedule_expiry()
             self._layout(enter=True, replacing=True)
+            return True
+        return False
 
     def _schedule_expiry(self):
         older = self._queue.stack(4)[1:]
@@ -472,9 +477,16 @@ class Overlay(QWidget):
                 widest = max(widest, line_width)
                 x = -line_width / 2
                 # Keep an unchanged prefix at its original screen coordinates while
-                # there is room. When wrapping is unavoidable, ease into the new row.
+                # there is room. Never pin the shared "(Russian)" tag off-center.
                 first = old_starts.get(caption.serial)
-                if not age and not line_index and first and tokens and first.token == tokens[0]:
+                if (
+                    not age
+                    and not line_index
+                    and first
+                    and tokens
+                    and first.token == tokens[0]
+                    and first.token != "(Russian)"
+                ):
                     x = max(-width / 2, min(first.x - widths[0] / 2, width / 2 - line_width))
                     widest = max(widest, 2 * max(-x, x + line_width))
                 baseline = y + (line_index * self._row_height + self._baseline) * scale

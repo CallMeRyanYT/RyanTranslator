@@ -67,6 +67,7 @@ def test_tab_selection_and_safe_device_restore(dashboard):
 
 def test_final_only_transcript_and_clean_shutdown(dashboard, monkeypatch):
     w = dashboard
+    w.cfg.overlay.live_drafts = True
     closed = Event()
     allow_final = Event()
     captured = Event()

@@ -97,6 +97,7 @@ class Session(QObject):
                 worker = Thread(target=self._guarded, args=(target,), name=target.__name__, daemon=True)
                 worker.start()
                 self._workers.append(worker)
+            last_draft = (-1, "")
             while not self.stop.is_set():
                 entry = self._queue.take()
                 if not entry:
@@ -104,16 +105,32 @@ class Session(QObject):
                 generation, item = entry
                 if generation != self.generation or self.stop.is_set():
                     continue
+                live_drafts = bool(getattr(self.config.overlay, "live_drafts", False))
+                if not item.final and not live_drafts:
+                    continue
                 self.translating.emit(True)
                 utterance = engine.decode(item.audio, item.final, self.stop)
                 result = None
-                if utterance and utterance[1] in ("ru", "en"):
+                # Only compute rough OPUS previews when live drafts are explicitly enabled.
+                need_preview = live_drafts and (
+                    not item.final or self.config.translator in ("local", "endpoint")
+                )
+                if utterance and utterance[1] in ("ru", "en") and need_preview:
                     result = engine.translate(utterance, False, self.stop)
                 self.translating.emit(False)
                 if self.stop.is_set() or generation != self.generation:
                     continue
                 self.device.emit(engine.device)
-                self.caption.emit(generation, item.id, result, "pending" if item.final else "interim")
+                if item.final:
+                    if need_preview:
+                        self.caption.emit(generation, item.id, result, "pending")
+                    elif not utterance:
+                        self.caption.emit(generation, item.id, None, "pending")
+                elif live_drafts:
+                    draft_text = result.english if result else ""
+                    if result is None or (item.id, draft_text) != last_draft:
+                        last_draft = (item.id, draft_text)
+                        self.caption.emit(generation, item.id, result, "interim")
                 if utterance and item.final:
                     # A slow translator must never build an unbounded speech backlog.
                     from queue import Full
@@ -146,7 +163,7 @@ class Session(QObject):
             if generation != self.generation:
                 continue
             engine = self._engine
-            if preview and (self.config.translator == "offline" or self._finals.qsize() > 2):
+            if preview and (self.config.translator == "offline" or self._finals.qsize() > 4):
                 result = preview
                 engine.translator.remember(result.original, result.english)
             else:

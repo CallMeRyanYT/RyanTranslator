@@ -446,6 +446,8 @@ class Dashboard(QMainWindow):
 
     def _style(self):
         self.overlay.apply_config(self.cfg.overlay)
+        if self.session:
+            self.session.config.overlay.live_drafts = self.cfg.overlay.live_drafts
         self.save_timer.start()
 
     def _geometry(self, x, y, width):
@@ -643,9 +645,14 @@ class Dashboard(QMainWindow):
             return
         english = f"(Russian) {result.english}" if result.language == "ru" else result.english
         if phase == "final":
-            if key not in self.untranslated and key == self.latest_id:
+            if key in self.untranslated:
+                if not self.overlay.refine(key, english, result.original) and key >= self.latest_id:
+                    self.latest_id = key
+                    self.overlay.push(english, result.original, True, key)
+            elif key >= self.latest_id:
+                self.latest_id = key
                 self.overlay.push(english, result.original, True, key)
-            elif key in self.untranslated:
+            else:
                 self.overlay.refine(key, english, result.original)
             self.untranslated.discard(key)
             self.history.add(english, result.original)
