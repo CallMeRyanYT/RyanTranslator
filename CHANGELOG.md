@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.1.3 — Eliminate Double Voice During Discord Screen Share
+
+- Fixed friends hearing your voice doubled/echoed while screen-sharing with Virtual Mic enabled:
+  - Added native Windows Core Audio `WasapiRenderStream` and `play_render_audio` in `audio/_wasapi.py` tagged with `AudioCategory_GameChat` (with `AudioCategory_Communications` fallback).
+  - Windows Core Audio excludes `AudioCategory_GameChat` render streams from `VAD\Process_Loopback` (used by Discord Screen Share and OBS application capture) without triggering Windows communications ducking.
+  - Routed both Virtual Mic passthrough/TTS (`CABLE Input`) and local sidetone/PTT cues (`router.monitor`) through screenshare-isolated `AudioCategory_GameChat` streams with bounded drift-proof ring buffering and automatic PortAudio fallback.
+
 ## v2.1.2 — Permanent Output Volume Recovery & Cache-Proof Auto-Updater
 
 - Fixed missing **OUTPUT LEVEL** / dead loopback capture permanently:

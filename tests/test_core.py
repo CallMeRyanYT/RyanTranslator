@@ -60,7 +60,7 @@ def test_bad_values_do_not_clobber_valid_preferences(tmp_path):
 
 def test_versions():
     assert is_newer("v1.10.0", "1.9.0")
-    assert is_newer("2.1.3") and not is_newer("2.1.2")
+    assert is_newer("2.1.4") and not is_newer("2.1.3")
     for tag in ("v1.0.0", "0.9.0", "v9.0.0-rc1", "garbage", "v1.2.3 <img>"):
         assert not is_newer(tag)
 

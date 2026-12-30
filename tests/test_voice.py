@@ -194,3 +194,152 @@ def test_monitor_always_writes_float32_to_output_stream():
         assert len(written) == 2 and all(chunk.dtype == np.float32 for chunk in written)
     finally:
         mgr.close()
+
+
+def test_isolated_duplex_stream_and_ring_buffer_prevent_screenshare_echo():
+    from ryantranslator.audio._wasapi import AUDIO_CATEGORY_GAME_CHAT, _FloatRingBuffer
+
+    # 1) Ring buffer bounds clock-drift latency without unbounded growth.
+    ring = _FloatRingBuffer(channels=2, capacity_frames=1440, high_water_frames=1080, trim_target_frames=480)
+    empty_chunk, has_audio = ring.read(480)
+    assert not has_audio and empty_chunk.shape == (480, 2) and float(np.max(np.abs(empty_chunk))) == 0.0
+
+    for i in range(12):
+        block = np.full((480, 2), float(i + 1) * 0.05, dtype=np.float32)
+        ring.write(block)
+    assert ring.buffered_frames <= 1080
+    out, has_audio = ring.read(480)
+    assert has_audio and out.dtype == np.float32 and float(out[-1, 0]) >= 0.5
+
+    # 2) _IsolatedDuplexStream tags CABLE Input with AudioCategory_GameChat, runs Gate, and detects drop.
+    created_renders = []
+    created_inputs = []
+
+    class _FakeRender:
+        def __init__(self, device_name, *, samplerate, channels, category):
+            self.device_name = device_name
+            self.samplerate = samplerate
+            self.channels = channels
+            self.category = category
+            self.active = False
+            self.chunks = []
+            self.closed = False
+            created_renders.append(self)
+
+        def start(self):
+            self.active = True
+            return self
+
+        def write(self, buf):
+            self.chunks.append(buf.copy())
+
+        def stop(self):
+            self.active = False
+
+        def abort(self):
+            self.active = False
+
+        def close(self):
+            self.active = False
+            self.closed = True
+
+    class _FakeInput:
+        def __init__(self, *, callback, **kwargs):
+            self.callback = callback
+            self.kwargs = kwargs
+            self.active = False
+            self.closed = False
+            created_inputs.append(self)
+
+        def start(self):
+            self.active = True
+
+        def stop(self):
+            self.active = False
+
+        def abort(self):
+            self.active = False
+
+        def close(self):
+            self.active = False
+            self.closed = True
+
+    class _FakeSD:
+        def WasapiSettings(self, auto_convert=True):
+            return {"auto_convert": auto_convert}
+
+        def InputStream(self, **kwargs):
+            return _FakeInput(**kwargs)
+
+        def Stream(self, **kwargs):
+            raise AssertionError("Should not fall back when GameChat render succeeds")
+
+    gate = router.Gate(mute_processing=True)
+    duplex = router._IsolatedDuplexStream(
+        _FakeSD(),
+        gate,
+        mic_index=1,
+        cable_index=2,
+        mic_name="Microphone (Razer Seiren Mini)",
+        cable_name="CABLE Input (VB-Audio Virtual Cable)",
+        out_channels=2,
+        render_factory=_FakeRender,
+    )
+
+    with duplex as s:
+        assert s.active
+        assert created_renders[0].category == AUDIO_CATEGORY_GAME_CHAT
+        assert created_renders[0].device_name == "CABLE Input (VB-Audio Virtual Cable)"
+
+        # Idle passthrough forwards mic audio to GameChat render stream.
+        mic_block = np.full((480, 1), 0.25, dtype=np.float32)
+        created_inputs[0].callback(mic_block, 480, None, None)
+        assert np.allclose(created_renders[0].chunks[-1], 0.25)
+
+        # PTT recording mutes output cleanly.
+        tok = gate.hold()
+        assert tok is not None
+        created_inputs[0].callback(mic_block, 480, None, None)
+        assert float(np.max(np.abs(created_renders[0].chunks[-1]))) == 0.0
+
+        # PTT speaking sends Russian TTS through GameChat render stream.
+        rel = gate.release()
+        assert rel is not None
+        assert gate.speak(rel[0], np.full(480, 0.4, dtype=np.float32))
+        created_inputs[0].callback(mic_block, 480, None, None)
+        assert np.allclose(created_renders[0].chunks[-1], 0.4)
+
+        # Render device drop marks stream inactive so VoiceService auto-reconnects.
+        created_renders[0].active = False
+        assert not s.active
+
+    assert created_inputs[0].closed and created_renders[0].closed
+
+    # 3) If isolated WASAPI render fails, _IsolatedDuplexStream falls back cleanly to sd.Stream.
+    fallback_streams = []
+
+    class _FallbackSD:
+        def WasapiSettings(self, auto_convert=True):
+            return None
+
+        def Stream(self, **kwargs):
+            st = _FakeInput(callback=kwargs["callback"])
+            fallback_streams.append(st)
+            return st
+
+    def _boom(*args, **kwargs):
+        raise OSError("COM unavailable")
+
+    fb_duplex = router._IsolatedDuplexStream(
+        _FallbackSD(),
+        router.Gate(),
+        mic_index=1,
+        cable_index=2,
+        mic_name="Mic",
+        cable_name="CABLE Input (VB-Audio Virtual Cable)",
+        out_channels=2,
+        render_factory=_boom,
+    )
+    with fb_duplex as s:
+        assert s.active and len(fallback_streams) == 1
+    assert fallback_streams[0].closed
