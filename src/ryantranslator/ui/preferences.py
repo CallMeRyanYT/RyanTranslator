@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from ryantranslator import __version__
+from ryantranslator.audio.devices import DEFAULT_HOST_API, DeviceInfo, DeviceSpec, match_device
 from ryantranslator.core.hotkeys import KEYS
 from ryantranslator.core.updates import LATEST, check_release
 
@@ -210,7 +211,7 @@ class Preferences(QObject):
             }[self.cfg.translator]
         )
 
-    def refresh(self):
+    def refresh(self, _checked: bool = False, *, reason: str = "manual"):
         if not self.refresh_button.isEnabled():
             return
         self.refresh_button.setEnabled(False)
@@ -218,7 +219,7 @@ class Preferences(QObject):
         def scan():
             devices, processes = [], []
             try:
-                from ryantranslator.audio import list_devices, list_processes, supports_process_loopback
+                from ryantranslator.audio import list_processes, supports_process_loopback
 
                 message = (
                     "If app capture fails, all sound from the selected output is captured. "
@@ -227,7 +228,10 @@ class Preferences(QObject):
                     else "App capture requires Windows build 20348 or newer. Using system audio."
                 )
                 processes = list_processes()
-                devices = list_devices()
+                snapshot, _ = self.dashboard.audio_manager.refresh(reason=reason)
+                devices = list(snapshot.loopbacks)
+                if snapshot.pa_error and not devices:
+                    message = "Couldn’t list audio sources. Check the playback device and refresh."
             except Exception:
                 logging.exception("Device refresh failed")
                 message = "Couldn’t list audio sources. Check the playback device and refresh."
@@ -235,33 +239,83 @@ class Preferences(QObject):
 
         Thread(target=scan, name="audio-sources", daemon=True).start()
 
+    def apply_snapshot(self, snapshot) -> None:
+        self._populate_devices(list(snapshot.loopbacks))
+
+    def _populate_devices(self, devices) -> None:
+        normalized: list[DeviceInfo] = []
+        for item in devices:
+            if isinstance(item, DeviceInfo):
+                normalized.append(item)
+            else:
+                idx, title = item
+                normalized.append(
+                    DeviceInfo(
+                        index=int(idx),
+                        name=str(title),
+                        host_api_name=DEFAULT_HOST_API,
+                        direction="loopback",
+                        is_loopback=True,
+                    )
+                )
+        self.devices = normalized
+        box = self.device_box
+        while box.count() > 1:
+            box.removeItem(box.count() - 1)
+        for dev in normalized:
+            box.addItem(dev.name, dev.spec)
+        if self.cfg.output_device.device_name:
+            matched = match_device(normalized, self.cfg.output_device, direction="loopback")
+            if matched is None:
+                box.addItem(
+                    f"{self.cfg.output_device.device_name} (disconnected)",
+                    DeviceSpec(
+                        self.cfg.output_device.device_name,
+                        self.cfg.output_device.host_api_name,
+                        "loopback",
+                    ),
+                )
+                box.setCurrentIndex(box.count() - 1)
+            else:
+                for i in range(1, box.count()):
+                    spec = box.itemData(i)
+                    if isinstance(spec, DeviceSpec) and spec.device_name == matched.name:
+                        box.setCurrentIndex(i)
+                        break
+        else:
+            box.setCurrentIndex(0)
+
     def _sources(self, devices, processes, message):
         self.refresh_button.setEnabled(True)
         self.route_hint.setText(message)
-        self.devices, self.processes = devices, processes
-        for box, items, key, name in (
-            (self.device_box, devices, self.cfg.device_index, self.cfg.device_name),
-            (self.process_box, processes, self.cfg.process_id, self.cfg.process_name),
-        ):
-            while box.count() > 1:
-                box.removeItem(box.count() - 1)
-            for index, title in items:
-                display = f"{title}  ·  PID {index}" if box is self.process_box else title
-                box.addItem(display, index)
-            if name:
-                current = next(
-                    (i for i, n in items if n == name and i == key),
-                    next((i for i, n in items if n == name), None),
-                )
-                if current is None:
-                    box.addItem(f"{name} (unavailable)", key)
-                    box.setCurrentIndex(box.count() - 1)
-                else:
-                    box.setCurrentIndex(box.findData(current))
+        self._populate_devices(devices)
+        self.processes = processes
+        box = self.process_box
+        while box.count() > 1:
+            box.removeItem(box.count() - 1)
+        for index, title in processes:
+            box.addItem(f"{title}  ·  PID {index}", index)
+        if self.cfg.process_name:
+            current = next(
+                (i for i, n in processes if n == self.cfg.process_name and i == self.cfg.process_id),
+                next((i for i, n in processes if n == self.cfg.process_name), None),
+            )
+            if current is None:
+                box.addItem(f"{self.cfg.process_name} (unavailable)", self.cfg.process_id)
+                box.setCurrentIndex(box.count() - 1)
+            else:
+                box.setCurrentIndex(box.findData(current))
 
     def _device_selected(self):
-        self.cfg.device_index = self.device_box.currentData()
-        self.cfg.device_name = dict(self.devices).get(self.cfg.device_index, "")
+        spec = self.device_box.currentData()
+        if isinstance(spec, DeviceSpec):
+            self.cfg.output_device = DeviceSpec(
+                device_name=spec.device_name,
+                host_api_name=spec.host_api_name,
+                direction="loopback",
+            )
+        else:
+            self.cfg.output_device = DeviceSpec("", DEFAULT_HOST_API, "loopback")
         self.changed.emit()
 
     def _process_selected(self):

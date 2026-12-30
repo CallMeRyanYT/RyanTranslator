@@ -5,7 +5,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import closing, contextmanager
+from contextlib import closing
 from queue import Empty, Full, Queue
 
 import numpy as np
@@ -13,12 +13,18 @@ import psutil
 import pyaudiowpatch as pa
 
 from . import _wasapi
+from .devices import DEFAULT_HOST_API, DeviceInfo, DeviceSpec, match_device
+from .manager import (
+    AudioDeviceManager,
+    StreamController,
+    close_stream_safely,
+    get_device_manager,
+)
 from .signal import Resampler
 
 AudioCallback = Callable[[np.ndarray], None]
 StatusCallback = Callable[[str], None]
-_device_lock = threading.Lock()
-_active_devices: list[tuple[int, str]] | None = None
+_stream_context = threading.local()
 
 
 def supports_process_loopback() -> bool:
@@ -49,32 +55,47 @@ def _devices(audio) -> list[tuple[int, str]]:
     ]
 
 
-def list_devices() -> list[tuple[int, str]]:
-    # PortAudio caches device IDs until termination. Never race a live stream's
-    # initialization/termination on another thread just to enumerate devices.
-    with _device_lock:
-        if _active_devices is not None:
-            return _active_devices.copy()
-        with pa.PyAudio() as audio:
-            return _devices(audio)
-
-
-@contextmanager
-def _portaudio():
-    global _active_devices
-    with _device_lock:
-        audio = pa.PyAudio()
-        try:
-            _active_devices = _devices(audio)
-        except Exception:
-            audio.terminate()
-            raise
+def _device_infos(audio) -> tuple[list[DeviceInfo], dict[int, dict]]:
+    raw_by_index: dict[int, dict] = {}
+    infos: list[DeviceInfo] = []
+    default_index = None
     try:
-        yield audio, _active_devices
-    finally:
-        with _device_lock:
-            _active_devices = None
-            audio.terminate()
+        default_dev = audio.get_default_wasapi_loopback()
+        if default_dev:
+            default_index = default_dev.get("index")
+    except Exception:
+        pass
+    for d in audio.get_loopback_device_info_generator():
+        if not d.get("isLoopbackDevice") or int(d.get("maxInputChannels", 0)) <= 0:
+            continue
+        idx = int(d["index"])
+        host_api_name = DEFAULT_HOST_API
+        host_idx = d.get("hostApi")
+        if host_idx is not None and hasattr(audio, "get_host_api_info_by_index"):
+            try:
+                host_api_name = audio.get_host_api_info_by_index(host_idx)["name"]
+            except Exception:
+                pass
+        raw_by_index[idx] = d
+        infos.append(
+            DeviceInfo(
+                index=idx,
+                name=str(d["name"]),
+                host_api_name=host_api_name,
+                direction="loopback",
+                max_input_channels=int(d.get("maxInputChannels", 0) or 0),
+                max_output_channels=int(d.get("maxOutputChannels", 0) or 0),
+                default_sample_rate=float(d.get("defaultSampleRate", 48000.0) or 48000.0),
+                is_default=(idx == default_index),
+                is_loopback=True,
+            )
+        )
+    return infos, raw_by_index
+
+
+def list_devices(manager: AudioDeviceManager | None = None) -> list[tuple[int, str]]:
+    mgr = manager or get_device_manager()
+    return mgr.snapshot().loopback_pairs()
 
 
 def _resolve(items: list[tuple[int, str]], key: int | None, name: str) -> int | None:
@@ -135,11 +156,20 @@ def _process(pid, name, stop, on_audio, on_status):
             sink.push(packet)
 
 
+def _safe_render_endpoints(default_only: bool) -> frozenset[str] | None:
+    try:
+        return _wasapi.render_endpoints(default_only)
+    except Exception:
+        return None
+
+
 def _system(audio, device, stop, on_audio):
     rate = int(device["defaultSampleRate"])
     channels = int(device["maxInputChannels"])
     sink = _Sink(rate, channels, on_audio)
     packets: Queue[bytes] = Queue(maxsize=16)
+    pause = getattr(_stream_context, "pause", None)
+    stream_ref = getattr(_stream_context, "stream_ref", None)
 
     def receive(data, frames, timing, flags):
         try:
@@ -149,22 +179,26 @@ def _system(audio, device, stop, on_audio):
         return None, pa.paContinue
 
     # Callback mode allows shutdown even when the output device is silent.
-    with closing(
-        audio.open(
-            format=pa.paInt16,
-            channels=channels,
-            rate=rate,
-            input=True,
-            input_device_index=device["index"],
-            frames_per_buffer=round(rate * 0.02),
-            stream_callback=receive,
-        )
-    ) as stream:
+    stream = audio.open(
+        format=pa.paInt16,
+        channels=channels,
+        rate=rate,
+        input=True,
+        input_device_index=device["index"],
+        frames_per_buffer=round(rate * 0.02),
+        stream_callback=receive,
+    )
+    if stream_ref is not None:
+        stream_ref[0] = stream
+    failed = False
+    try:
         # PortAudio may remain active after USB unplug. Watch Core Audio too.
-        endpoints = _wasapi.render_endpoints(False)
-        default = _wasapi.render_endpoints(True)
-        next_check = time.monotonic() + 1
+        endpoints = _safe_render_endpoints(False)
+        default = _safe_render_endpoints(True)
+        next_check = time.monotonic() + 1.0
         while not stop.is_set():
+            if pause is not None and pause.is_set():
+                return
             try:
                 packet = packets.get(timeout=0.032)
             except Empty:
@@ -172,12 +206,36 @@ def _system(audio, device, stop, on_audio):
             sink.push(packet)
             if time.monotonic() >= next_check:
                 if not stream.is_active():
+                    failed = True
                     raise OSError("Audio device stopped")
-                if endpoints != _wasapi.render_endpoints(False) or default != _wasapi.render_endpoints(
-                    True
+                cur_endpoints = _safe_render_endpoints(False)
+                cur_default = _safe_render_endpoints(True)
+                if (
+                    endpoints is not None
+                    and cur_endpoints is not None
+                    and (endpoints != cur_endpoints or default != cur_default)
                 ):
+                    failed = True
                     raise OSError("Audio devices changed")
-                next_check = time.monotonic() + 1
+                next_check = time.monotonic() + 1.0
+    except Exception:
+        failed = True
+        raise
+    finally:
+        if stream_ref is not None:
+            stream_ref[0] = None
+        close_stream_safely(stream, abort=failed, timeout=1.0)
+
+
+def _lookup_device_dict(audio, info: DeviceInfo, raw_by_index: dict[int, dict]) -> dict:
+    if hasattr(audio, "get_device_info_by_index"):
+        try:
+            return audio.get_device_info_by_index(info.index)
+        except Exception:
+            pass
+    if info.index in raw_by_index:
+        return raw_by_index[info.index]
+    raise LookupError(f"Device {info.name} unavailable")
 
 
 def capture(
@@ -188,9 +246,12 @@ def capture(
     on_status: StatusCallback,
     *,
     device_name: str = "",
+    host_api_name: str = DEFAULT_HOST_API,
     process_name: str = "",
+    manager: AudioDeviceManager | None = None,
+    poll_interval: float = 1.5,
 ) -> None:
-    """Blocking worker entry point. Failure of the optional app route is visible."""
+    """Blocking worker entry point coordinated with AudioDeviceManager for hot-plug recovery."""
     if stop.is_set():
         return
     fallback = ""
@@ -204,31 +265,177 @@ def capture(
             logging.warning("Application loopback failed: %s", exc)
             fallback = "App unavailable • "
 
-    failures = 0
-    while not stop.is_set():
-        started = time.monotonic()
-        try:
-            with _portaudio() as (audio, devices):
-                selected = _resolve(devices, device_index, device_name)
-                if selected is None:
-                    device = audio.get_default_wasapi_loopback()
-                else:
-                    device = audio.get_device_info_by_index(selected)
-                    device_name = device["name"]
-                if not device["isLoopbackDevice"] or device["maxInputChannels"] <= 0:
-                    raise OSError("No output loopback device available")
-                on_status(f"{fallback}System • {device['name']}")
+    mgr = manager or get_device_manager()
+    preferred_name = device_name.strip()
+    preferred_spec = (
+        DeviceSpec(preferred_name, host_api_name, "loopback") if preferred_name else None
+    )
+    legacy_index = device_index if not preferred_name else None
+    last_name = preferred_name
+
+    pause_requested = threading.Event()
+    paused_ack = threading.Event()
+    paused_ack.set()
+    resume_event = threading.Event()
+    resume_event.set()
+    closed = threading.Event()
+    active_stream_ref: list = [None]
+
+    def _pause(timeout: float) -> bool:
+        if closed.is_set() or stop.is_set():
+            return False
+        resume_event.clear()
+        pause_requested.set()
+        if not paused_ack.wait(timeout):
+            close_stream_safely(active_stream_ref[0], abort=True, timeout=0.5)
+        return not closed.is_set() and not stop.is_set()
+
+    def _resume(_snapshot) -> None:
+        pause_requested.clear()
+        resume_event.set()
+
+    controller = StreamController("subtitle_loopback", "pyaudiowpatch", _pause, _resume)
+    mgr.register_stream(controller)
+    waiting_label = ""
+
+    try:
+        while not stop.is_set():
+            if pause_requested.is_set():
+                paused_ack.set()
+                while not stop.is_set() and not resume_event.wait(0.05):
+                    pass
+                continue
+
+            device = None
+            audio = None
+            wait_needed = False
+            attempt_rev = mgr.revision
+
+            try:
+                with mgr.lock:
+                    if stop.is_set() or pause_requested.is_set():
+                        continue
+                    attempt_rev = mgr.revision
+                    audio = mgr.get_pyaudio()
+                    infos, raw_by_index = _device_infos(audio)
+                    if preferred_spec is not None:
+                        matched = match_device(infos, preferred_spec, direction="loopback")
+                        if matched is None:
+                            wait_needed = True
+                        else:
+                            device = _lookup_device_dict(audio, matched, raw_by_index)
+                    else:
+                        pairs = [(d.index, d.name) for d in infos]
+                        selected = (
+                            _resolve(pairs, legacy_index, last_name)
+                            if legacy_index is not None
+                            else None
+                        )
+                        if selected is not None:
+                            matched_info = next((d for d in infos if d.index == selected), None)
+                            if matched_info is not None:
+                                device = _lookup_device_dict(audio, matched_info, raw_by_index)
+                                last_name = device["name"]
+                        if device is None:
+                            try:
+                                device = audio.get_default_wasapi_loopback()
+                            except (OSError, LookupError, ValueError):
+                                if infos:
+                                    device = _lookup_device_dict(audio, infos[0], raw_by_index)
+                                else:
+                                    wait_needed = True
+            except (OSError, LookupError, ValueError) as exc:
+                if stop.is_set():
+                    return
+                if pause_requested.is_set():
+                    continue
+                logging.warning("Loopback device lookup failed: %s", exc)
+                wait_needed = True
+
+            if wait_needed or device is None:
+                paused_ack.set()
+                label = preferred_name or "audio output device"
+                if waiting_label != label:
+                    waiting_label = label
+                    on_status(f"Waiting for {label} to reconnect...")
+                new_rev = mgr.wait_for_refresh(attempt_rev, stop, timeout=poll_interval)
+                if stop.is_set():
+                    return
+                if pause_requested.is_set():
+                    continue
+                if new_rev == attempt_rev:
+                    with mgr.lock:
+                        try:
+                            mgr.get_pyaudio(recreate=True)
+                        except Exception:
+                            pass
+                continue
+
+            if not device.get("isLoopbackDevice") or int(device.get("maxInputChannels", 0)) <= 0:
+                paused_ack.set()
+                label = preferred_name or "audio output device"
+                if waiting_label != label:
+                    waiting_label = label
+                    on_status(f"Waiting for {label} to reconnect...")
+                rev = mgr.revision
+                mgr.wait_for_refresh(rev, stop, timeout=poll_interval)
+                continue
+
+            waiting_label = ""
+            on_status(f"{fallback}System • {device['name']}")
+            paused_ack.clear()
+            _stream_context.pause = pause_requested
+            _stream_context.stream_ref = active_stream_ref
+            try:
                 _system(audio, device, stop, on_audio)
+            except (OSError, LookupError, ValueError) as exc:
+                if stop.is_set():
+                    return
+                if pause_requested.is_set():
+                    continue
+                logging.warning("Loopback stream interrupted: %s", exc)
+                if preferred_name:
+                    waiting_label = preferred_name
+                    on_status(f"Waiting for {preferred_name} to reconnect...")
+                    rev = mgr.revision
+                    with mgr.lock:
+                        try:
+                            mgr.get_pyaudio(recreate=True)
+                        except Exception:
+                            pass
+                    # If the preferred device is already gone, wait for hot-plug or next poll.
+                    with mgr.lock:
+                        try:
+                            infos, _ = _device_infos(mgr.get_pyaudio())
+                            still_present = (
+                                match_device(infos, preferred_spec, direction="loopback")
+                                is not None
+                            )
+                        except Exception:
+                            still_present = False
+                    if not still_present:
+                        mgr.wait_for_refresh(rev, stop, timeout=poll_interval)
+                else:
+                    on_status("Reconnecting to system output…")
+                    with mgr.lock:
+                        try:
+                            mgr.get_pyaudio(recreate=True)
+                        except Exception:
+                            pass
+                    stop.wait(0.25)
+                continue
+            else:
+                if pause_requested.is_set():
+                    continue
                 return
-        except (OSError, LookupError, ValueError) as exc:
-            if stop.is_set():
-                return
-            if time.monotonic() - started >= 2:
-                failures = 0
-            failures += 1
-            if failures >= 4:
-                raise RuntimeError(f"Unable to capture system output: {exc}") from exc
-            if failures >= 2:
-                device_index, device_name = None, ""
-            on_status("Reconnecting to system output…")
-            stop.wait(0.3 * failures)
+            finally:
+                _stream_context.pause = None
+                _stream_context.stream_ref = None
+                active_stream_ref[0] = None
+                paused_ack.set()
+    finally:
+        closed.set()
+        paused_ack.set()
+        resume_event.set()
+        mgr.unregister_stream("subtitle_loopback")
+        mgr.release_pyaudio_if_idle()

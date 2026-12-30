@@ -1,48 +1,69 @@
 """Bounded PTT audio state machine. The PortAudio callback only moves PCM."""
 
+from __future__ import annotations
+
 from threading import Event, Lock
+from uuid import uuid4
 
 import numpy as np
+
+from ryantranslator.audio.devices import (
+    DEFAULT_HOST_API,
+    DeviceInfo,
+    DeviceSpec,
+    is_cable_input,
+    match_device,
+)
+from ryantranslator.audio.manager import (
+    AudioDeviceManager,
+    StreamController,
+    close_stream_safely,
+    get_device_manager,
+)
 
 RATE = 48000
 LIMIT = RATE * 28
 
 
+class DeviceDisconnectedError(ValueError):
+    """Raised when a preferred microphone or virtual cable is currently unavailable."""
+
+    def __init__(self, device_name: str, role: str, message: str):
+        super().__init__(message)
+        self.device_name = device_name
+        self.role = role
+
+
 def is_cable(name):
-    name = name.casefold()
-    return name.startswith("cable input") and ("vb-audio" in name or "vb audio" in name)
+    return is_cable_input(name)
 
 
-def devices():
-    import sounddevice as sd
-
-    host = next((h for h in sd.query_hostapis() if h["name"] == "Windows WASAPI"), None)
-    if not host:
-        raise OSError("Windows WASAPI is unavailable.")
-    entries = sd.query_devices()
-    mics = {}
-    cables = {}
-    for i in host["devices"]:
-        d = entries[i]
-        name = d["name"]
-        if d["max_input_channels"] and not name.casefold().startswith("cable output"):
-            mics[name] = i
-        if d["max_output_channels"] and is_cable(name):
-            cables[name] = i
-    first = host["default_input_device"]
-    mics = dict(sorted(mics.items(), key=lambda item: item[1] != first))
-    output = host["default_output_device"]
-    if output < 0 or "cable" in entries[output]["name"].casefold():
-        output = None
-    return mics, cables, output
+def devices(manager: AudioDeviceManager | None = None, *, refresh: bool = False):
+    mgr = manager or get_device_manager()
+    snap = mgr.refresh(reason="manual")[0] if refresh else mgr.snapshot()
+    if snap.sd_error and not snap.mics and not snap.cables:
+        raise OSError(snap.sd_error)
+    output = snap.monitor_output.index if snap.monitor_output is not None else None
+    return snap.mic_map(), snap.cable_map(), output
 
 
 def choose(inputs, name, label):
-    if name and name not in inputs:
-        raise ValueError(f"{label} disconnected. Select a device in Voice Studio.")
     if not inputs:
         raise ValueError(f"No {label} available. Check Voice Studio.")
-    return inputs[name] if name else next(iter(inputs.values()))
+    if not name:
+        return next(iter(inputs.values()))
+    if name in inputs:
+        return inputs[name]
+    candidates = [
+        DeviceInfo(index=index, name=title, host_api_name=DEFAULT_HOST_API)
+        for title, index in inputs.items()
+    ]
+    matched = match_device(candidates, name)
+    if matched is not None:
+        return matched.index
+    raise DeviceDisconnectedError(
+        name, label, f"{label} disconnected. Select a device in Voice Studio."
+    )
 
 
 class Gate:
@@ -57,10 +78,27 @@ class Gate:
         self.lock = Lock()
         self.voice = None
         self.level = 0.0
+        self.muted = False
+
+    def set_muted(self, muted: bool) -> None:
+        with self.lock:
+            self.muted = bool(muted)
+            if self.muted:
+                self.level = 0.0
+
+    def mute_disconnect(self) -> None:
+        """Atomically zero output and cancel in-flight audio when a device disconnects."""
+        with self.lock:
+            self.muted = True
+            self.token.set()
+            self.size = 0
+            self.state = "idle"
+            self.voice = None
+            self.level = 0.0
 
     def hold(self):
         with self.lock:
-            if self.state != "idle":
+            if self.state != "idle" or self.muted:
                 return None
             self.token = Event()
             self.size = 0
@@ -84,7 +122,13 @@ class Gate:
 
     def speak(self, token, voice):
         with self.lock:
-            if self.state != "processing" or token is not self.token or token.is_set() or not len(voice):
+            if (
+                self.muted
+                or self.state != "processing"
+                or token is not self.token
+                or token.is_set()
+                or not len(voice)
+            ):
                 return False
             self.voice = voice
             self.pos = 0
@@ -103,8 +147,14 @@ class Gate:
     def callback(self, indata, outdata, frames, timing, status):
         outdata.fill(0)
         mic = indata[:, 0]
-        self.level = float(np.max(np.abs(mic)))
+        if not np.isfinite(mic).all():
+            self.level = 0.0
+            return
         with self.lock:
+            if self.muted:
+                self.level = 0.0
+                return
+            self.level = float(np.max(np.abs(mic)))
             if self.state == "idle" or (self.state == "processing" and not self.mute_processing):
                 outdata[:] = mic[:, None]
             elif self.state == "recording":
@@ -120,66 +170,170 @@ class Gate:
                     self.voice = None
 
 
-def stream(gate, cfg):
-    import sounddevice as sd
+def _resolve_device_from_cfg(
+    mgr: AudioDeviceManager,
+    spec: DeviceSpec,
+    *,
+    role: str,
+) -> DeviceInfo:
+    snap = mgr.snapshot()
+    if role == "microphone":
+        if not snap.mics:
+            if spec.device_name:
+                raise DeviceDisconnectedError(
+                    spec.device_name, role, f"Waiting for {spec.device_name} to reconnect..."
+                )
+            raise ValueError("No microphone available. Check Voice Studio.")
+        matched = mgr.resolve_mic(spec)
+        if matched is None:
+            raise DeviceDisconnectedError(
+                spec.device_name, role, "microphone disconnected. Select a device in Voice Studio."
+            )
+        return matched
 
-    mics, cables, _ = devices()
-    mic = choose(mics, cfg.mic_name, "microphone")
-    cable = choose(cables, cfg.cable_name, "VB-Cable")
-    output = sd.query_devices(cable)
-    if not is_cable(output["name"]):
-        raise ValueError("Select CABLE Input in Voice Studio.")
-    return sd.Stream(
-        samplerate=RATE,
-        blocksize=480,
-        latency="low",
-        device=(mic, cable),
-        dtype="float32",
-        channels=(1, min(2, output["max_output_channels"])),
-        callback=gate.callback,
-        extra_settings=sd.WasapiSettings(auto_convert=True),
-    )
+    if not snap.cables:
+        if spec.device_name:
+            raise DeviceDisconnectedError(
+                spec.device_name, role, f"Waiting for {spec.device_name} to reconnect..."
+            )
+        raise ValueError("No VB-Cable available. Check Voice Studio.")
+    matched = mgr.resolve_cable(spec)
+    if matched is None:
+        raise DeviceDisconnectedError(
+            spec.device_name, role, "VB-Cable disconnected. Select a device in Voice Studio."
+        )
+    return matched
 
 
-def monitor(audio, token, volume=1):
+def stream(gate, cfg, *, manager: AudioDeviceManager | None = None):
+    mgr = manager or get_device_manager()
+    sd = mgr._sounddevice()
+    with mgr.lock:
+        mic_spec = getattr(
+            cfg, "mic_device", DeviceSpec(getattr(cfg, "mic_name", ""), DEFAULT_HOST_API, "input")
+        )
+        cable_spec = getattr(
+            cfg,
+            "cable_device",
+            DeviceSpec(getattr(cfg, "cable_name", ""), DEFAULT_HOST_API, "output"),
+        )
+        mic = _resolve_device_from_cfg(mgr, mic_spec, role="microphone")
+        cable = _resolve_device_from_cfg(mgr, cable_spec, role="VB-Cable")
+        output = sd.query_devices(cable.index)
+        if not is_cable(output["name"]):
+            raise ValueError("Select CABLE Input in Voice Studio.")
+        handle = sd.Stream(
+            samplerate=RATE,
+            blocksize=480,
+            latency="low",
+            device=(mic.index, cable.index),
+            dtype="float32",
+            channels=(1, min(2, output["max_output_channels"])),
+            callback=gate.callback,
+            extra_settings=sd.WasapiSettings(auto_convert=True),
+        )
+        handle.resolved_mic_name = mic.name
+        handle.resolved_cable_name = cable.name
+        return handle
+
+
+def monitor(audio, token, volume=1, *, manager: AudioDeviceManager | None = None):
     """Never point the local monitor or the start cue at the virtual cable."""
-    import sounddevice as sd
+    mgr = manager or get_device_manager()
+    sd = mgr._sounddevice()
+    stream_id = f"voice_monitor:{uuid4().hex[:8]}"
+    done = Event()
+    sink_ref: list = [None]
 
-    _, _, output = devices()
-    if output is None:
-        raise ValueError("Set the Windows default playback device to your headphones.")
-    with sd.OutputStream(
-        device=output,
-        channels=1,
-        dtype="float32",
-        samplerate=RATE,
-        latency="low",
-        extra_settings=sd.WasapiSettings(auto_convert=True),
-    ) as sink:
+    def _pause(timeout: float) -> bool:
+        token.set()
+        if not done.wait(timeout):
+            close_stream_safely(sink_ref[0], abort=True, timeout=0.5)
+        return False
+
+    controller = StreamController(stream_id, "sounddevice", _pause, lambda _: None)
+    with mgr.lock:
+        snap = mgr.snapshot()
+        output = snap.monitor_output.index if snap.monitor_output is not None else None
+        if output is None:
+            raise ValueError("Set the Windows default playback device to your headphones.")
+        sink = sd.OutputStream(
+            device=output,
+            channels=1,
+            dtype="float32",
+            samplerate=RATE,
+            latency="low",
+            extra_settings=sd.WasapiSettings(auto_convert=True),
+        )
+        sink_ref[0] = sink
+        mgr.register_stream(controller)
+        sink.start()
+
+    aborted = False
+    try:
         for offset in range(0, len(audio), 480):
             if token.is_set():
-                sink.abort()
+                aborted = True
                 return
             sink.write(audio[offset : offset + 480] * volume)
+    except Exception:
+        aborted = True
+        raise
+    finally:
+        close_stream_safely(sink, abort=aborted, timeout=1.0)
+        sink_ref[0] = None
+        done.set()
+        mgr.unregister_stream(stream_id)
 
 
-def record(mic_name, progress, stop):
-    import sounddevice as sd
-
+def record(mic_name, progress, stop, *, manager: AudioDeviceManager | None = None):
     from ryantranslator.ai.models import check_cancelled
 
-    mic = choose(devices()[0], mic_name, "microphone")
+    mgr = manager or get_device_manager()
+    sd = mgr._sounddevice()
+    stream_id = f"voice_record:{uuid4().hex[:8]}"
+    done = Event()
+    source_ref: list = [None]
+
+    def _pause(timeout: float) -> bool:
+        stop.set()
+        if not done.wait(timeout):
+            close_stream_safely(source_ref[0], abort=True, timeout=0.5)
+        return False
+
+    controller = StreamController(stream_id, "sounddevice", _pause, lambda _: None)
+    with mgr.lock:
+        spec = (
+            mic_name
+            if isinstance(mic_name, DeviceSpec)
+            else DeviceSpec(mic_name or "", DEFAULT_HOST_API, "input")
+        )
+        mic = _resolve_device_from_cfg(mgr, spec, role="microphone")
+        source = sd.InputStream(
+            device=mic.index,
+            channels=1,
+            dtype="float32",
+            samplerate=RATE,
+            extra_settings=sd.WasapiSettings(auto_convert=True),
+        )
+        source_ref[0] = source
+        mgr.register_stream(controller)
+        source.start()
+
     audio = np.empty(10 * RATE, dtype=np.float32)
-    with sd.InputStream(
-        device=mic,
-        channels=1,
-        dtype="float32",
-        samplerate=RATE,
-        extra_settings=sd.WasapiSettings(auto_convert=True),
-    ) as source:
+    aborted = False
+    try:
         for i in range(100):
             check_cancelled(stop)
             if i % 10 == 0:
                 progress(f"Recording • {10 - i // 10} s left", i)
             audio[i * 4800 : i * 4800 + 4800] = source.read(4800)[0][:, 0]
-    return audio
+        return audio
+    except Exception:
+        aborted = True
+        raise
+    finally:
+        close_stream_safely(source, abort=aborted, timeout=1.0)
+        source_ref[0] = None
+        done.set()
+        mgr.unregister_stream(stream_id)

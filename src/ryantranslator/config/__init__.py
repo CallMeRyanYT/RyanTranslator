@@ -7,6 +7,8 @@ import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
+from ryantranslator.audio.devices import DEFAULT_HOST_API, DeviceSpec
+
 
 def data_dir() -> Path:
     return Path(os.environ.get("APPDATA", Path.home())) / "RyanTranslator"
@@ -31,8 +33,9 @@ class OverlayConfig:
 @dataclass
 class Config:
     mode: str = "system"
-    device_index: int | None = None
-    device_name: str = ""
+    output_device: DeviceSpec = field(
+        default_factory=lambda: DeviceSpec("", DEFAULT_HOST_API, "loopback")
+    )
     process_id: int | None = None
     process_name: str = ""
     preset: str = "large-v3-russian"
@@ -47,8 +50,12 @@ class Config:
     endpoint: str = "http://127.0.0.1:11434/v1"
     endpoint_model: str = "qwen3:4b"
     ptt_key: str = "Right Alt"
-    mic_name: str = ""
-    cable_name: str = ""
+    mic_device: DeviceSpec = field(
+        default_factory=lambda: DeviceSpec("", DEFAULT_HOST_API, "input")
+    )
+    cable_device: DeviceSpec = field(
+        default_factory=lambda: DeviceSpec("", DEFAULT_HOST_API, "output")
+    )
     sidetone: int = 0
     normalize_voice: bool = True
     mute_processing: bool = True
@@ -60,6 +67,30 @@ class Config:
     silence_ms: int = 450
     visible: bool = True
     overlay: OverlayConfig = field(default_factory=OverlayConfig)
+
+    @property
+    def device_name(self) -> str:
+        return self.output_device.device_name
+
+    @device_name.setter
+    def device_name(self, value: str) -> None:
+        self.output_device.device_name = value
+
+    @property
+    def mic_name(self) -> str:
+        return self.mic_device.device_name
+
+    @mic_name.setter
+    def mic_name(self, value: str) -> None:
+        self.mic_device.device_name = value
+
+    @property
+    def cable_name(self) -> str:
+        return self.cable_device.device_name
+
+    @cable_name.setter
+    def cable_name(self, value: str) -> None:
+        self.cable_device.device_name = value
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
@@ -82,21 +113,37 @@ class Config:
             _restore(cfg, raw)
             if isinstance(raw.get("overlay"), dict):
                 _restore(cfg.overlay, raw["overlay"])
+            for field_name, legacy_key, direction in _DEVICE_FIELDS:
+                spec = getattr(cfg, field_name)
+                if isinstance(raw.get(field_name), dict):
+                    _restore_device(spec, raw[field_name], direction)
+                elif isinstance(raw.get(legacy_key), str):
+                    spec.device_name = raw[legacy_key]
         return cfg
 
     def save(self, path: Path | None = None) -> None:
         path = path or data_dir() / "config.json"
         path.parent.mkdir(parents=True, exist_ok=True)
+        payload = asdict(self)
+        payload.pop("device_index", None)
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=path.parent, delete=False
         ) as tmp:
             tmp_path = Path(tmp.name)
-            json.dump(asdict(self), tmp, indent=2, ensure_ascii=False)
+            json.dump(payload, tmp, indent=2, ensure_ascii=False)
         try:
             os.replace(tmp_path, path)
         finally:
             tmp_path.unlink(missing_ok=True)
 
+
+_DEVICE_FIELDS = (
+    ("output_device", "device_name", "loopback"),
+    ("mic_device", "mic_name", "input"),
+    ("cable_device", "cable_name", "output"),
+)
+_NESTED_KEYS = {"overlay", "output_device", "mic_device", "cable_device"}
+_DIRECTIONS = {"loopback", "input", "output"}
 
 _CHOICES = {
     "mode": {"system", "process"},
@@ -113,7 +160,6 @@ _LIMITS = {
     "pill_x": (-100000, 100000),
     "pill_y": (-100000, 100000),
     "process_id": (1, 2**32 - 1),
-    "device_index": (0, 65535),
     "font_size": (16, 64),
     "outline": (0, 8),
     "opacity": (0, 95),
@@ -124,9 +170,25 @@ _LIMITS = {
 }
 
 
+def _restore_device(spec: DeviceSpec, data: dict, default_direction: str) -> None:
+    name = data.get("device_name")
+    if isinstance(name, str):
+        spec.device_name = name
+    host_api = data.get("host_api_name")
+    if isinstance(host_api, str) and host_api.strip():
+        spec.host_api_name = host_api.strip()
+    direction = data.get("direction")
+    if isinstance(direction, str) and direction in _DIRECTIONS:
+        spec.direction = direction
+    else:
+        spec.direction = default_direction
+
+
 def _restore(obj, data: dict) -> None:
     for item in fields(obj):
         key = item.name
+        if key in _NESTED_KEYS:
+            continue
         value = data.get(key)
         if key in _LIMITS:
             low, high = _LIMITS[key]
@@ -139,6 +201,6 @@ def _restore(obj, data: dict) -> None:
         elif key == "text_color":
             if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
                 continue
-        elif type(value) is not type(getattr(obj, key)) or key == "overlay":
+        elif type(value) is not type(getattr(obj, key)):
             continue
         setattr(obj, key, value)

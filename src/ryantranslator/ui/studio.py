@@ -7,6 +7,7 @@ from PySide6.QtCore import QObject, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QCheckBox, QFileDialog, QLineEdit, QSlider
 
+from ryantranslator.audio.devices import DEFAULT_HOST_API, DeviceInfo, DeviceSpec, match_device
 from ryantranslator.core.hotkeys import HOLD
 from ryantranslator.voice_mic import router
 from ryantranslator.voice_mic.service import VoiceService, background
@@ -24,7 +25,7 @@ class Studio(QObject):
         super().__init__(dashboard)
         self.dashboard = dashboard
         self.cfg = dashboard.cfg
-        self.service = VoiceService(dashboard.pool)
+        self.service = VoiceService(dashboard.pool, manager=dashboard.audio_manager)
         self.voices = self.service.voices
         self.busy = None
         self.starting = False
@@ -66,8 +67,8 @@ class Studio(QObject):
         self.key.setCurrentIndex(max(0, self.key.findData(self.cfg.ptt_key)))
         self.voice.setCurrentIndex(max(0, self.voice.findData(self.cfg.voice)))
         for widget, title, key in [
-            (self.mic, "Real microphone", "mic_name"),
-            (self.cable, "Virtual output", "cable_name"),
+            (self.mic, "Real microphone", "mic_device"),
+            (self.cable, "Virtual output", "cable_device"),
             (self.key, "Hold to translate", "ptt_key"),
             (self.voice, "Russian voice", "voice"),
         ]:
@@ -167,40 +168,86 @@ class Studio(QObject):
         self._change("sidetone", value)
 
     def _change(self, key, value):
-        setattr(self.cfg, key, value)
+        if key == "mic_device":
+            if isinstance(value, DeviceSpec):
+                self.cfg.mic_device = DeviceSpec(value.device_name, value.host_api_name, "input")
+            else:
+                self.cfg.mic_device = DeviceSpec(str(value or ""), DEFAULT_HOST_API, "input")
+        elif key == "cable_device":
+            if isinstance(value, DeviceSpec):
+                self.cfg.cable_device = DeviceSpec(
+                    value.device_name, value.host_api_name, "output"
+                )
+            else:
+                self.cfg.cable_device = DeviceSpec(str(value or ""), DEFAULT_HOST_API, "output")
+        else:
+            setattr(self.cfg, key, value)
         self.dashboard.save_timer.start()
         self._sync()
 
-    def scan(self):
+    def scan(self, _checked: bool = False):
+        if not self.refresh.isEnabled():
+            return
         self.refresh.setEnabled(False)
 
         def work():
             try:
-                mics, cables, _ = router.devices()
-                self.scanned.emit(mics, cables, "")
+                snapshot, _ = self.dashboard.audio_manager.refresh(reason="manual")
+                self.scanned.emit(list(snapshot.mics), list(snapshot.cables), snapshot.sd_error)
             except Exception as exc:
-                self.scanned.emit({}, {}, str(exc))
+                self.scanned.emit([], [], str(exc))
 
         background(work)
 
+    def apply_snapshot(self, snapshot) -> None:
+        self._devices(list(snapshot.mics), list(snapshot.cables), snapshot.sd_error)
+
+    @staticmethod
+    def _coerce_devices(items, direction: str) -> list[DeviceInfo]:
+        if isinstance(items, dict):
+            return [
+                DeviceInfo(
+                    index=int(idx),
+                    name=str(title),
+                    host_api_name=DEFAULT_HOST_API,
+                    direction=direction,
+                )
+                for title, idx in items.items()
+            ]
+        return list(items)
+
     def _devices(self, mics, cables, error):
         self.refresh.setEnabled(True)
-        self.banner.setText(error or ("VB-Cable ready" if cables else "VB-Cable required for Discord"))
-        self.download.setVisible(not bool(cables))
-        self.setup.setVisible(not bool(cables))
-        for box, items, name in [
-            (self.mic, mics, self.cfg.mic_name),
-            (self.cable, cables, self.cfg.cable_name),
+        mic_infos = self._coerce_devices(mics, "input")
+        cable_infos = self._coerce_devices(cables, "output")
+        self.banner.setText(
+            error or ("VB-Cable ready" if cable_infos else "VB-Cable required for Discord")
+        )
+        self.download.setVisible(not bool(cable_infos))
+        self.setup.setVisible(not bool(cable_infos))
+        for box, infos, saved, direction in [
+            (self.mic, mic_infos, self.cfg.mic_device, "input"),
+            (self.cable, cable_infos, self.cfg.cable_device, "output"),
         ]:
             box.clear()
-            for title in items:
-                box.addItem(title, title)
-            if name and name not in items:
-                box.addItem(name + " (disconnected)", name)
-            if name:
-                box.setCurrentIndex(box.findData(name))
+            for dev in infos:
+                box.addItem(dev.name, dev.spec)
+            if saved.device_name:
+                matched = match_device(infos, saved, direction=direction)
+                if matched is not None:
+                    for i in range(box.count()):
+                        spec = box.itemData(i)
+                        if isinstance(spec, DeviceSpec) and spec.device_name == matched.name:
+                            box.setCurrentIndex(i)
+                            break
+                else:
+                    box.addItem(
+                        f"{saved.device_name} (disconnected)",
+                        DeviceSpec(saved.device_name, saved.host_api_name, direction),
+                    )
+                    box.setCurrentIndex(box.count() - 1)
             if not box.count():
-                box.addItem("No device found", "")
+                box.addItem("No device found", DeviceSpec("", DEFAULT_HOST_API, direction))
 
     def toggle(self):
         if self.service.enabled or self.starting:
@@ -289,7 +336,12 @@ class Studio(QObject):
                 message = "Done"
                 if action in ("record", "import"):
                     audio = (
-                        router.record(cfg.mic_name, self.service.progress, stop)
+                        router.record(
+                            cfg.mic_device,
+                            self.service.progress,
+                            stop,
+                            manager=self.dashboard.audio_manager,
+                        )
                         if action == "record"
                         else read_audio(path)
                     )

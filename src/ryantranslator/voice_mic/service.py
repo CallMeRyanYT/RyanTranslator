@@ -11,11 +11,20 @@ import soxr
 from PySide6.QtCore import QObject, Signal
 
 from ryantranslator.ai.models import check_cancelled
+from ryantranslator.audio.devices import friendly_device_label
+from ryantranslator.audio.manager import (
+    AudioDeviceManager,
+    StreamController,
+    close_stream_safely,
+    get_device_manager,
+)
 from ryantranslator.audio.processor import SpeechProcessor
 from ryantranslator.core.hotkeys import HOLD
 
 from . import router
 from .tts import Voices
+
+_DEFAULT_STREAM = router.stream
 
 
 def key_down(vk):
@@ -42,14 +51,19 @@ class VoiceService(QObject):
     level = Signal(float)
     ended = Signal()
 
-    def __init__(self, pool):
+    def __init__(self, pool, manager: AudioDeviceManager | None = None, *, poll_interval: float = 1.5):
         super().__init__()
         self.pool = pool
+        self.manager = manager or get_device_manager()
+        self.poll_interval = poll_interval
         self.voices = Voices()
         self.gate = router.Gate()
         self.stop = Event()
         self.enabled = False
         self.was_live = False
+        self.reconnecting = False
+        self.active_mic_name = ""
+        self.active_cable_name = ""
         self.thread = None
         self.sidetone = 0
         self.cfg = None
@@ -59,6 +73,9 @@ class VoiceService(QObject):
             return
         self.cfg = deepcopy(cfg)
         self.was_live = False
+        self.reconnecting = False
+        self.active_mic_name = ""
+        self.active_cable_name = ""
         self.sidetone = cfg.sidetone
         self.gate = router.Gate(cfg.mute_processing)
         self.stop = Event()
@@ -66,7 +83,8 @@ class VoiceService(QObject):
 
     def disable(self):
         self.stop.set()
-        self.gate.cancel()
+        self.gate.mute_disconnect()
+        self.manager.notify_device_change()
 
     def close(self):
         self.disable()
@@ -87,60 +105,254 @@ class VoiceService(QObject):
 
     def _run(self):
         gate, cfg = self.gate, self.cfg
+        target_cfg = deepcopy(cfg)
+        key = HOLD.get(cfg.ptt_key, HOLD["Right Alt"])
+        warmed = False
+        preferred_mic = cfg.mic_name
+        preferred_cable = cfg.cable_name
+        waiting_label = ""
+
+        pause_requested = Event()
+        paused_ack = Event()
+        paused_ack.set()
+        resume_event = Event()
+        resume_event.set()
+        closed = Event()
+        active_stream_ref: list = [None, None]  # [context_manager, stream]
+
+        def _pause(timeout: float) -> bool:
+            if closed.is_set() or self.stop.is_set():
+                return False
+            resume_event.clear()
+            pause_requested.set()
+            if not paused_ack.wait(timeout):
+                gate.mute_disconnect()
+                close_stream_safely(
+                    active_stream_ref[1],
+                    abort=True,
+                    timeout=0.5,
+                    context_manager=active_stream_ref[0],
+                )
+            return not closed.is_set() and not self.stop.is_set()
+
+        def _resume(_snapshot) -> None:
+            pause_requested.clear()
+            resume_event.set()
+
+        controller = StreamController("voice_mic", "sounddevice", _pause, _resume)
+        self.manager.register_stream(controller)
+
         try:
-            key = HOLD.get(cfg.ptt_key, HOLD["Right Alt"])
-            with router.stream(gate, cfg) as stream:
-                self.enabled = True
-                self.was_live = True
-                self.live.emit(True)
-                self.status.emit(f"Mic live • Hold {cfg.ptt_key} to translate. Esc cancels.")
-                background(self._warm, cfg, self.stop)
-                pressed = False
-                old = "idle"
-                next_level = 0.0
-                while not self.stop.wait(0.008):
-                    if not stream.active:
-                        raise RuntimeError("Microphone stream closed. Refresh Voice Studio.")
-                    now = time.monotonic()
-                    if now >= next_level:
-                        self.level.emit(min(1.0, gate.level * 3.5))
-                        next_level = now + 0.04
-                    down = key_down(key)
-                    if key_down(27) and gate.state != "idle":
-                        gate.cancel()
-                        self.status.emit("Cancelled • mic passthrough restored")
-                        self.hud.emit("")
-                    elif down and not pressed:
-                        if gate.state == "speaking":
+            while not self.stop.is_set():
+                if pause_requested.is_set():
+                    paused_ack.set()
+                    while not self.stop.is_set() and not resume_event.wait(0.05):
+                        pass
+                    continue
+
+                if preferred_mic and not target_cfg.mic_name:
+                    target_cfg.mic_name = preferred_mic
+                if preferred_cable and not target_cfg.cable_name:
+                    target_cfg.cable_name = preferred_cable
+
+                stream_cm = None
+                stream = None
+                disconnected = False
+                aborted = False
+                attempt_rev = self.manager.revision
+
+                try:
+                    stream_cm = (
+                        router.stream(gate, target_cfg, manager=self.manager)
+                        if router.stream is _DEFAULT_STREAM
+                        else router.stream(gate, target_cfg)
+                    )
+                    paused_ack.clear()
+                    stream = stream_cm.__enter__()
+                    active_stream_ref[0] = stream_cm
+                    active_stream_ref[1] = stream
+                except Exception as exc:
+                    close_stream_safely(stream, abort=True, timeout=1.0, context_manager=stream_cm)
+                    active_stream_ref[0] = None
+                    active_stream_ref[1] = None
+                    paused_ack.set()
+                    if self.stop.is_set():
+                        break
+                    if pause_requested.is_set():
+                        continue
+                    if not self.was_live:
+                        self.status.emit(str(exc) or type(exc).__name__)
+                        break
+                    # Device dropped while live: mute CABLE Input cleanly and wait for hot-plug.
+                    gate.mute_disconnect()
+                    self.reconnecting = True
+                    self.level.emit(0.0)
+                    self.hud.emit("")
+                    missing = (
+                        getattr(exc, "device_name", "")
+                        or preferred_mic
+                        or self.active_mic_name
+                        or preferred_cable
+                        or "microphone"
+                    )
+                    if waiting_label != missing:
+                        waiting_label = missing
+                        self.status.emit(f"Waiting for {missing} to reconnect...")
+                    new_rev = self.manager.wait_for_refresh(
+                        attempt_rev, self.stop, timeout=self.poll_interval
+                    )
+                    if self.stop.is_set():
+                        break
+                    if pause_requested.is_set():
+                        continue
+                    if new_rev == attempt_rev:
+                        try:
+                            self.manager.refresh(
+                                reason="reconnect_poll", exclude_stream_id="voice_mic"
+                            )
+                        except Exception:
+                            pass
+                    continue
+
+                try:
+                    resolved_mic = getattr(stream, "resolved_mic_name", "") or getattr(
+                        stream_cm, "resolved_mic_name", ""
+                    )
+                    resolved_cable = getattr(stream, "resolved_cable_name", "") or getattr(
+                        stream_cm, "resolved_cable_name", ""
+                    )
+                    if resolved_mic:
+                        self.active_mic_name = resolved_mic
+                        if not preferred_mic:
+                            preferred_mic = resolved_mic
+                            target_cfg.mic_name = resolved_mic
+                    if resolved_cable:
+                        self.active_cable_name = resolved_cable
+                        if not preferred_cable:
+                            preferred_cable = resolved_cable
+                            target_cfg.cable_name = resolved_cable
+
+                    reconnected = self.reconnecting
+                    self.reconnecting = False
+                    waiting_label = ""
+                    gate.set_muted(False)
+
+                    if not self.was_live:
+                        self.enabled = True
+                        self.was_live = True
+                        self.live.emit(True)
+
+                    if reconnected:
+                        label = friendly_device_label(
+                            resolved_mic or preferred_mic or "microphone"
+                        )
+                        self.status.emit(
+                            f"Mic live • Reconnected to {label} • Hold {cfg.ptt_key} to translate"
+                        )
+                    else:
+                        self.status.emit(
+                            f"Mic live • Hold {cfg.ptt_key} to translate. Esc cancels."
+                        )
+
+                    if not warmed:
+                        warmed = True
+                        background(self._warm, cfg, self.stop)
+
+                    pressed = False
+                    old = "idle"
+                    next_level = 0.0
+                    while not self.stop.wait(0.008):
+                        if pause_requested.is_set():
+                            break
+                        if not stream.active:
+                            disconnected = True
+                            break
+                        now = time.monotonic()
+                        if now >= next_level:
+                            self.level.emit(min(1.0, gate.level * 3.5))
+                            next_level = now + 0.04
+                        down = key_down(key)
+                        if key_down(27) and gate.state != "idle":
                             gate.cancel()
+                            self.status.emit("Cancelled • mic passthrough restored")
                             self.hud.emit("")
-                        elif token := gate.hold():
-                            self.hud.emit("🎙  Recording EN → RU…")
-                            t = np.arange(3360, dtype=np.float32) / 48000
-                            cue = (np.sin(2 * np.pi * 720 * t) * np.hanning(len(t))).astype(np.float32)
-                            background(_monitor, cue, token, 0.06)
-                    elif not down and pressed and (item := gate.release()):
-                        self.hud.emit("Translating EN → RU…")
-                        background(self._send, gate, cfg, *item, "")
-                    pressed = down
-                    if old == "speaking" and gate.state == "idle":
-                        self.hud.emit("")
-                        self.status.emit(f"Mic live • Hold {cfg.ptt_key} to translate")
-                    old = gate.state
+                        elif down and not pressed:
+                            if gate.state == "speaking":
+                                gate.cancel()
+                                self.hud.emit("")
+                            elif token := gate.hold():
+                                self.hud.emit("🎙  Recording EN → RU…")
+                                t = np.arange(3360, dtype=np.float32) / 48000
+                                cue = (np.sin(2 * np.pi * 720 * t) * np.hanning(len(t))).astype(
+                                    np.float32
+                                )
+                                background(_monitor, cue, token, 0.06)
+                        elif not down and pressed and (item := gate.release()):
+                            self.hud.emit("Translating EN → RU…")
+                            background(self._send, gate, cfg, *item, "")
+                        pressed = down
+                        if old == "speaking" and gate.state == "idle":
+                            self.hud.emit("")
+                            self.status.emit(f"Mic live • Hold {cfg.ptt_key} to translate")
+                        old = gate.state
+                except Exception as exc:
+                    if not self.stop.is_set() and not pause_requested.is_set():
+                        logging.warning("Voice mic stream interrupted: %s", exc)
+                        disconnected = True
+                        aborted = True
+                finally:
+                    if disconnected:
+                        gate.mute_disconnect()
+                        aborted = True
+                    elif pause_requested.is_set():
+                        gate.set_muted(True)
+                    close_stream_safely(
+                        stream, abort=aborted, timeout=1.0, context_manager=stream_cm
+                    )
+                    active_stream_ref[0] = None
+                    active_stream_ref[1] = None
+                    paused_ack.set()
+
+                if self.stop.is_set():
+                    break
+                if pause_requested.is_set():
+                    continue
+                if disconnected:
+                    self.reconnecting = True
+                    self.level.emit(0.0)
+                    self.hud.emit("")
+                    missing = preferred_mic or self.active_mic_name or "microphone"
+                    waiting_label = missing
+                    self.status.emit(f"Waiting for {missing} to reconnect...")
+                    rev = self.manager.revision
+                    try:
+                        self.manager.refresh(reason="disconnect", exclude_stream_id="voice_mic")
+                    except Exception:
+                        pass
+                    if self.manager.revision == rev:
+                        self.manager.wait_for_refresh(
+                            rev, self.stop, timeout=self.poll_interval
+                        )
         except Exception as exc:
             self.status.emit(str(exc) or type(exc).__name__)
         finally:
+            closed.set()
+            paused_ack.set()
+            resume_event.set()
+            self.manager.unregister_stream("voice_mic")
             self.enabled = False
+            self.reconnecting = False
             self.stop.set()
-            gate.cancel()
+            gate.mute_disconnect()
             self.hud.emit("")
+            self.level.emit(0.0)
             self.live.emit(False)
             if cfg.unload_on_pause:
                 self.pool.unload_idle()
             self.ended.emit()
 
     def send_test(self, text):
-        if not self.enabled:
+        if not self.enabled or self.reconnecting:
             raise ValueError("Turn on Virtual Mic to route the test to VC.")
         token = self.gate.begin_test()
         self.hud.emit("Translating test → RU…")

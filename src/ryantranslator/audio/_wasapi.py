@@ -1,9 +1,11 @@
 """Small Windows Core Audio binding. All COM interfaces belong to the capture thread."""
 
 import ctypes as ct
+import logging
+import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from ctypes import POINTER, WINFUNCTYPE, byref
 from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, ULONG, WORD
@@ -19,6 +21,11 @@ _HANDLER_IIDS = {
     UUID("00000000-0000-0000-c000-000000000046").bytes_le,  # IUnknown
     UUID("94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90").bytes_le,  # IAgileObject
     UUID("41d949ab-9862-444a-80f6-c261334da5eb").bytes_le,
+}
+_NOTIFY_IIDS = {
+    UUID("00000000-0000-0000-c000-000000000046").bytes_le,  # IUnknown
+    UUID("94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90").bytes_le,  # IAgileObject
+    UUID("7991eec9-7e89-4d85-8390-6c703cec60c0").bytes_le,  # IMMNotificationClient
 }
 
 
@@ -250,3 +257,219 @@ def render_endpoints(default_only: bool) -> frozenset[str]:
             _check(item(collection, i, byref(device)))
             ids.add(_device_id(device))
         return frozenset(ids)
+
+
+def audio_endpoints_fingerprint() -> frozenset[tuple[str, str]]:
+    """Fast Core Audio snapshot of active render/capture endpoints and console defaults."""
+    if sys.platform != "win32":
+        return frozenset()
+    with _apartment(), ExitStack() as cleanup:
+        devices = _PTR()
+        _check(_ole.CoCreateInstance(_CLSID_ENUMERATOR, None, 1, _IID_ENUMERATOR, byref(devices)))
+        cleanup.callback(_release, devices)
+        entries: set[tuple[str, str]] = set()
+
+        enum = _method(devices, 3, DWORD, DWORD, POINTER(_PTR))
+        for flow, tag in ((0, "render"), (1, "capture")):
+            collection = _PTR()
+            hr = enum(devices, flow, 1, byref(collection))  # DEVICE_STATE_ACTIVE
+            if hr < 0 or not collection:
+                continue
+            try:
+                count = DWORD()
+                _check(_method(collection, 3, POINTER(DWORD))(collection, byref(count)))
+                item = _method(collection, 4, DWORD, POINTER(_PTR))
+                for i in range(count.value):
+                    dev = _PTR()
+                    if item(collection, i, byref(dev)) >= 0 and dev:
+                        entries.add((tag, _device_id(dev)))
+            finally:
+                _release(collection)
+
+        default = _method(devices, 4, DWORD, DWORD, POINTER(_PTR))
+        for flow, tag in ((0, "default_render"), (1, "default_capture")):
+            dev = _PTR()
+            if default(devices, flow, 0, byref(dev)) >= 0 and dev:
+                entries.add((tag, _device_id(dev)))
+
+        return frozenset(entries)
+
+
+class _PropertyKey(ct.Structure):
+    _fields_ = [("fmtid", ct.c_byte * 16), ("pid", DWORD)]
+
+
+class _NotifyClient(ct.Structure):
+    _fields_ = [("vtable", _PTR)]
+
+    def __init__(self, callback: Callable[[str, str], None]):
+        super().__init__(ct.addressof(_NOTIFY_VTABLE))
+        self.callback = callback
+        self.references = 1
+        with _notify_lock:
+            _notify_clients[ct.addressof(self)] = self
+
+
+_notify_clients: dict[int, _NotifyClient] = {}
+_notify_lock = threading.Lock()
+
+
+@WINFUNCTYPE(ULONG, _PTR)
+def _notify_add_ref(this):
+    with _notify_lock:
+        client = _notify_clients.get(this)
+        if client is None:
+            return 0
+        client.references += 1
+        return client.references
+
+
+@WINFUNCTYPE(ULONG, _PTR)
+def _notify_release(this):
+    with _notify_lock:
+        client = _notify_clients.get(this)
+        if client is None:
+            return 0
+        client.references -= 1
+        if client.references <= 0:
+            del _notify_clients[this]
+            return 0
+        return client.references
+
+
+@WINFUNCTYPE(_HR, _PTR, _PTR, POINTER(_PTR))
+def _notify_query(this, iid, out):
+    if ct.string_at(iid, 16) not in _NOTIFY_IIDS:
+        out[0] = None
+        return -2147467262  # E_NOINTERFACE
+    _notify_add_ref(this)
+    out[0] = this
+    return 0
+
+
+def _dispatch_notify(this: int, kind: str, device_id: str | None) -> int:
+    with _notify_lock:
+        client = _notify_clients.get(this)
+        callback = client.callback if client is not None else None
+    if callback is not None:
+        try:
+            callback(kind, device_id or "")
+        except Exception:
+            logging.warning("IMMNotificationClient callback error", exc_info=True)
+    return 0
+
+
+@WINFUNCTYPE(_HR, _PTR, LPCWSTR, DWORD)
+def _on_device_state_changed(this, device_id, new_state):
+    return _dispatch_notify(this, f"state:{new_state}", device_id)
+
+
+@WINFUNCTYPE(_HR, _PTR, LPCWSTR)
+def _on_device_added(this, device_id):
+    return _dispatch_notify(this, "added", device_id)
+
+
+@WINFUNCTYPE(_HR, _PTR, LPCWSTR)
+def _on_device_removed(this, device_id):
+    return _dispatch_notify(this, "removed", device_id)
+
+
+@WINFUNCTYPE(_HR, _PTR, DWORD, DWORD, LPCWSTR)
+def _on_default_device_changed(this, flow, role, device_id):
+    # Only react to console/communications default changes (roles 0 and 2).
+    if role in (0, 2):
+        return _dispatch_notify(this, f"default:{flow}:{role}", device_id)
+    return 0
+
+
+@WINFUNCTYPE(_HR, _PTR, LPCWSTR, _PropertyKey)
+def _on_property_value_changed(this, device_id, key):
+    # Ignore property/volume mutations so adjusting Windows mixer sliders doesn't restart audio.
+    return 0
+
+
+_NOTIFY_VTABLE = (_PTR * 8)(
+    *(
+        ct.cast(fn, _PTR)
+        for fn in (
+            _notify_query,
+            _notify_add_ref,
+            _notify_release,
+            _on_device_state_changed,
+            _on_device_added,
+            _on_device_removed,
+            _on_default_device_changed,
+            _on_property_value_changed,
+        )
+    )
+)
+
+
+class AudioNotificationWatcher:
+    """Background COM MTA watcher registered via IMMDeviceEnumerator notification callbacks."""
+
+    def __init__(self, on_event: Callable[[str, str], None]):
+        self._on_event = on_event
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._active = False
+        self._thread: threading.Thread | None = None
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def start(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        if self._thread and self._thread.is_alive():
+            return self._active
+        self._stop.clear()
+        self._ready.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="wasapi-hotplug", daemon=True
+        )
+        self._thread.start()
+        self._ready.wait(timeout=2.0)
+        return self._active
+
+    def _run(self) -> None:
+        client = None
+        enumerator = _PTR()
+        registered = False
+        try:
+            with _apartment():
+                _check(
+                    _ole.CoCreateInstance(
+                        _CLSID_ENUMERATOR, None, 1, _IID_ENUMERATOR, byref(enumerator)
+                    )
+                )
+                client = _NotifyClient(self._on_event)
+                register = _method(enumerator, 6, _PTR)
+                _check(register(enumerator, byref(client)))
+                registered = True
+                self._active = True
+                self._ready.set()
+                self._stop.wait()
+        except Exception as exc:
+            logging.warning("IMMNotificationClient unavailable: %s", exc)
+            self._active = False
+            self._ready.set()
+        finally:
+            self._active = False
+            if registered and enumerator and client is not None:
+                try:
+                    unregister = _method(enumerator, 7, _PTR)
+                    unregister(enumerator, byref(client))
+                except Exception:
+                    logging.warning("Failed to unregister IMMNotificationClient", exc_info=True)
+            _release(enumerator)
+            if client is not None:
+                _notify_release(ct.addressof(client))
+
+    def close(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._thread = None

@@ -186,17 +186,19 @@ class Session(QObject):
             # A reconnect or app-to-system fallback starts a new speech context.
             with self._stream_lock:
                 self._reset_stream()
+            self.level.emit(0.0)
             self.status.emit(text)
 
         cfg = self.config
         process = cfg.mode == "process"
         capture(
-            cfg.device_index,
+            None,
             cfg.process_id if process else None,
             self.stop,
             receive,
             route_changed,
-            device_name=cfg.device_name,
+            device_name=cfg.output_device.device_name,
+            host_api_name=cfg.output_device.host_api_name,
             process_name=cfg.process_name if process else "",
         )
         if not self.stop.is_set():

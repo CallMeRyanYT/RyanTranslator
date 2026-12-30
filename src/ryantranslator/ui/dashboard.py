@@ -4,7 +4,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Slot
+from PySide6.QtCore import QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from ryantranslator import __version__
 from ryantranslator.ai import EnginePool
+from ryantranslator.audio import AudioHotplugMonitor, get_device_manager
 from ryantranslator.config import Config
 from ryantranslator.core.hotkeys import Hotkeys
 from ryantranslator.core.pipeline import Session
@@ -35,13 +36,17 @@ from .widgets import History, LevelMeter, button, card, label, page, row, rule
 
 
 class Dashboard(QMainWindow):
-    def __init__(self, cfg: Config, *, interactive=True):
+    audio_updated = Signal(object, object, str)
+
+    def __init__(self, cfg: Config, *, interactive=True, audio_manager=None):
         super().__init__()
         self.setWindowTitle("RyanTranslator")
         self.setMinimumSize(850, 585)
         self.resize(1010, 750)
         self.cfg = cfg
         self.interactive = interactive
+        self.audio_manager = audio_manager or get_device_manager()
+        self.hotplug = None
         self.pool = EnginePool()
         self.toast = Toast()
         self.voice_hud = Toast(83)
@@ -83,6 +88,10 @@ class Dashboard(QMainWindow):
         self._navigate(0)
         self._sync_controls()
         self._settings_note()
+        self.audio_updated.connect(self._on_audio_updated)
+        self._audio_listener = self._emit_audio_updated
+        self.audio_manager.add_listener(self._audio_listener)
+        self.destroyed.connect(self._cleanup_audio_hooks)
         if interactive:
             self._tray()
             self.hotkeys = Hotkeys(
@@ -97,11 +106,51 @@ class Dashboard(QMainWindow):
             self.bind_master()
             self.pill.setVisible(cfg.show_pill)
             self.overlay.setVisible(cfg.visible)
+            self.hotplug = AudioHotplugMonitor(self.audio_manager, app=QApplication.instance())
+            self.hotplug.start()
             self.prefs.check()
-            self.prefs.refresh()
-            self.studio.scan()
+            self.prefs.refresh(reason="startup")
         self.status_timer = QTimer(self, interval=800)
         self.status_timer.timeout.connect(self._engine_status)
+
+    def _emit_audio_updated(self, snapshot, diff, reason):
+        try:
+            self.audio_updated.emit(snapshot, diff, reason)
+        except RuntimeError:
+            self.audio_manager.remove_listener(self._audio_listener)
+
+    def _cleanup_audio_hooks(self, *_args):
+        if self._audio_listener is not None:
+            self.audio_manager.remove_listener(self._audio_listener)
+            self._audio_listener = None
+        if self.hotplug is not None:
+            self.hotplug.close()
+            self.hotplug = None
+
+    @Slot(object, object, str)
+    def _on_audio_updated(self, snapshot, diff, reason):
+        if self.closing:
+            return
+        self.prefs.apply_snapshot(snapshot)
+        self.studio.apply_snapshot(snapshot)
+        message = diff.format_status()
+        if not message and reason == "manual":
+            message = "Audio devices refreshed"
+        if message:
+            self.note.setText(message)
+            if (
+                not self.studio.service.enabled
+                and self.studio.busy is None
+                and (
+                    reason == "manual"
+                    or diff.added_mics
+                    or diff.removed_mics
+                    or diff.added_cables
+                    or diff.removed_cables
+                    or diff.default_changed
+                )
+            ):
+                self.studio.status.setText(message)
 
     def _engine_status(self):
         engine = self.pool.engine
@@ -289,6 +338,7 @@ class Dashboard(QMainWindow):
         self.closing = True
         self.save_timer.stop()
         self._save()
+        self._cleanup_audio_hooks()
         if self.hotkeys:
             self.hotkeys.close()
         if self.tray:
@@ -513,7 +563,12 @@ class Dashboard(QMainWindow):
         self.listening = True
         self.overlay.discard_partial()
         self._set_source(text)
-        self._translating(False)
+        if text.startswith("Waiting for ") or text.startswith("Reconnecting"):
+            self.overlay.set_status("idle")
+            self.state.setText("Reconnecting")
+            self.note.setText(text)
+        else:
+            self._translating(False)
         self._sync_controls()
 
     @Slot(bool)
