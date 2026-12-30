@@ -56,6 +56,25 @@ def is_cable_input(name: str) -> bool:
     return folded.startswith("cable input") and ("vb-audio" in folded or "vb audio" in folded)
 
 
+def is_virtual_playback_endpoint(name: str) -> bool:
+    """Return True if a playback/loopback endpoint is a virtual bridge rather than real speakers."""
+    folded = name.strip().casefold()
+    if not folded:
+        return False
+    return any(
+        marker in folded
+        for marker in (
+            "vb-audio",
+            "vb audio",
+            "cable input",
+            "cable in ",
+            "steam streaming",
+            "virtual desktop",
+            "voicemeeter",
+        )
+    )
+
+
 def is_loopback_endpoint(name: str, info: dict | None = None) -> bool:
     """Return True if an input endpoint is a virtual loopback rather than a physical mic."""
     if info and info.get("isLoopbackDevice"):

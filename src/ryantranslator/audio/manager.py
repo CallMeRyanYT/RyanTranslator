@@ -18,6 +18,7 @@ from .devices import (
     compute_diff,
     is_cable_input,
     is_loopback_endpoint,
+    is_virtual_playback_endpoint,
     match_device,
 )
 
@@ -201,12 +202,21 @@ class AudioDeviceManager:
             self._revision_cv.notify_all()
 
     def wait_for_refresh(
-        self, after_revision: int, stop: threading.Event, timeout: float | None = None
+        self,
+        after_revision: int,
+        stop: threading.Event,
+        timeout: float | None = None,
+        *,
+        wake: threading.Event | None = None,
     ) -> int:
-        """Block until a newer snapshot revision arrives, `stop` is set, or `timeout` elapses."""
+        """Block until a newer snapshot revision arrives, `stop`/`wake` is set, or `timeout` elapses."""
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._revision_cv:
-            while self._revision <= after_revision and not stop.is_set():
+            while (
+                self._revision <= after_revision
+                and not stop.is_set()
+                and (wake is None or not wake.is_set())
+            ):
                 remaining = 0.1
                 if deadline is not None:
                     left = deadline - time.monotonic()
@@ -422,6 +432,9 @@ class AudioDeviceManager:
                         is_loopback=True,
                     )
                 )
+            loopbacks.sort(
+                key=lambda d: (not d.is_default, is_virtual_playback_endpoint(d.name), d.index)
+            )
             return tuple(loopbacks), default_name, ""
         except Exception as exc:
             logging.warning("pyaudiowpatch enumeration failed: %s", exc)

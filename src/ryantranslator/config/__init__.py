@@ -7,7 +7,11 @@ import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from ryantranslator.audio.devices import DEFAULT_HOST_API, DeviceSpec
+from ryantranslator.audio.devices import (
+    DEFAULT_HOST_API,
+    DeviceSpec,
+    is_virtual_playback_endpoint,
+)
 
 
 def data_dir() -> Path:
@@ -48,7 +52,7 @@ class Config:
     unload_on_pause: bool = False
     web_fallback: bool = False
     auto_check_updates: bool = True
-    settings_version: int = 4
+    settings_version: int = 5
     endpoint: str = "http://127.0.0.1:11434/v1"
     endpoint_model: str = "qwen3:4b"
     ptt_key: str = "Right Alt"
@@ -107,7 +111,8 @@ class Config:
         if isinstance(raw, dict):
             raw = dict(raw)
             version = raw.get("settings_version", 1)
-            if not isinstance(version, int) or version < 4:
+            migrated_from = version if isinstance(version, int) else 1
+            if migrated_from < 4:
                 # Upgrade older defaults to the ultra-low-latency, smooth-subtitle stack
                 # while respecting explicit custom/offline choices.
                 if raw.get("preset") == "large-v3-russian":
@@ -125,7 +130,8 @@ class Config:
                     if "settings_version" not in raw and overlay.get("fade_seconds") == 6:
                         overlay.pop("fade_seconds", None)
                     raw["overlay"] = overlay
-                raw["settings_version"] = 4
+            if migrated_from < 5:
+                raw["settings_version"] = 5
             _restore(cfg, raw)
             if isinstance(raw.get("overlay"), dict):
                 _restore(cfg.overlay, raw["overlay"])
@@ -135,6 +141,10 @@ class Config:
                     _restore_device(spec, raw[field_name], direction)
                 elif isinstance(raw.get(legacy_key), str):
                     spec.device_name = raw[legacy_key]
+            if migrated_from < 5 and is_virtual_playback_endpoint(cfg.output_device.device_name):
+                # Recover configs accidentally scroll-wheeled onto dead virtual loopbacks
+                # (e.g., Steam Streaming Microphone / VB-Cable) before wheel guards existed.
+                cfg.output_device.device_name = ""
         return cfg
 
     def save(self, path: Path | None = None) -> None:

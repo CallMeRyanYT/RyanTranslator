@@ -23,7 +23,12 @@ from PySide6.QtWidgets import (
 
 from ryantranslator import __version__
 from ryantranslator.ai import EnginePool
-from ryantranslator.audio import AudioHotplugMonitor, get_device_manager
+from ryantranslator.audio import (
+    DEFAULT_HOST_API,
+    AudioHotplugMonitor,
+    DeviceSpec,
+    get_device_manager,
+)
 from ryantranslator.config import Config
 from ryantranslator.core.hotkeys import Hotkeys
 from ryantranslator.core.pipeline import Session
@@ -116,6 +121,14 @@ class Dashboard(QMainWindow):
             self.prefs.refresh(reason="startup")
         self.status_timer = QTimer(self, interval=800)
         self.status_timer.timeout.connect(self._engine_status)
+        self.update_timer = QTimer(self, interval=30 * 60 * 1000)
+        self.update_timer.timeout.connect(self._periodic_update_check)
+        if interactive:
+            self.update_timer.start()
+
+    def _periodic_update_check(self):
+        if not self.closing and self.cfg.auto_check_updates:
+            self.prefs.check()
 
     def _update_banner(self, layout):
         self.update_banner = QFrame()
@@ -308,10 +321,15 @@ class Dashboard(QMainWindow):
         self.source.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.source.setMinimumWidth(20)
         self.lock_button = button("", self.toggle_lock)
+        self.use_default_button = button(
+            "Use default output", self.use_default_output, "reload", "primary"
+        )
+        self.use_default_button.hide()
         controls.addLayout(
             row(
                 self.state,
                 self.source,
+                self.use_default_button,
                 self.latency,
                 self.lock_button,
                 button("Test subtitle", self.preview, "overlay"),
@@ -394,6 +412,7 @@ class Dashboard(QMainWindow):
         self.pill.hide()
         self.studio.close()
         self.status_timer.stop()
+        self.update_timer.stop()
         self.pool.close()
         self.hide()
         if self.session:
@@ -428,6 +447,20 @@ class Dashboard(QMainWindow):
         )
         if not self.session:
             self._set_source(source)
+
+    def apply_output_device(self):
+        self.save_timer.start()
+        self.use_default_button.hide()
+        if self.session and not self.session.prepare_only and not self.session.stop.is_set():
+            if self.cfg.mode == "system":
+                self.session.switch_output_device(self.cfg.output_device)
+                return
+        self._settings()
+
+    def use_default_output(self, _checked: bool = False):
+        self.cfg.output_device = DeviceSpec("", DEFAULT_HOST_API, "loopback")
+        self.prefs.device_box.setCurrentIndex(0)
+        self.apply_output_device()
 
     def _settings(self):
         self.save_timer.start()
@@ -610,11 +643,18 @@ class Dashboard(QMainWindow):
         self.listening = True
         self.overlay.discard_partial()
         self._set_source(text)
-        if text.startswith("Waiting for ") or text.startswith("Reconnecting"):
+        if text.startswith("No audio on "):
+            self.overlay.set_status("listening")
+            self.state.setText("No audio")
+            self.note.setText(text)
+            self.use_default_button.show()
+        elif text.startswith("Waiting for ") or text.startswith("Reconnecting"):
+            self.use_default_button.hide()
             self.overlay.set_status("idle")
             self.state.setText("Reconnecting")
             self.note.setText(text)
         else:
+            self.use_default_button.hide()
             self._translating(False)
         self._sync_controls()
 
@@ -688,7 +728,12 @@ class Dashboard(QMainWindow):
         if self.closing:
             QApplication.quit()
             return
-        for widget in (self.progress, self.prefs.progress, self.prefs.change_note):
+        for widget in (
+            self.progress,
+            self.prefs.progress,
+            self.prefs.change_note,
+            self.use_default_button,
+        ):
             widget.hide()
         self.meter.reset()
         self.overlay.discard_partial()

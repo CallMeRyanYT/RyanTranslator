@@ -23,6 +23,7 @@ LATEST = f"https://github.com/{REPO}/releases/latest"
 _TRUSTED_DOWNLOAD_PREFIX = f"https://github.com/{REPO}/releases/download/"
 _TRUSTED_RELEASE_PREFIX = f"https://github.com/{REPO}/releases/"
 _TAG_RE = re.compile(r"v?\d+\.\d+\.\d+")
+_REDIRECT_TAG_RE = re.compile(r"/releases/tag/(v?\d+\.\d+\.\d+)(?:[/?#]|$)")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _INSTALLER_RE = re.compile(r"^RyanTranslator-v\d+\.\d+\.\d+-Setup\.exe$", re.IGNORECASE)
 _MAX_CHECKSUMS_BYTES = 1024 * 1024
@@ -86,56 +87,160 @@ def parse_sha256_sums(text: str, filename: str) -> str | None:
     return None
 
 
-def fetch_latest_release(current: str = __version__) -> tuple[str, ReleaseInfo | None]:
-    """Query GitHub Releases and return `(status_message, ReleaseInfo | None)`."""
+def _request_headers(current: str, *, accept: str | None = None) -> dict[str, str]:
+    headers = {
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "User-Agent": f"RyanTranslator/{current}",
+    }
+    if accept:
+        headers["Accept"] = accept
+    return headers
+
+
+def _parse_installer_from_checksums(text: str) -> str:
+    """Return the verified Setup.exe filename listed inside SHA256SUMS.txt, if present."""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].strip(), parts[1].strip().lstrip("*")
+        filename = Path(name).name
+        if _SHA256_RE.fullmatch(digest) and _INSTALLER_RE.fullmatch(filename):
+            return filename
+    return ""
+
+
+def _fetch_latest_via_web_redirect(current: str) -> tuple[bool, ReleaseInfo | None]:
+    """Resolve the newest GitHub release via the non-rate-limited web redirect.
+
+    Defeats GitHub API's 60-second CDN cache (`s-maxage=60`) and unauthenticated
+    60 req/hr API rate limits by reading the 302 `Location` of `/releases/latest`.
+    """
     try:
         with requests.get(
-            f"https://api.github.com/repos/{REPO}/releases/latest",
-            headers={"Accept": "application/vnd.github+json"},
+            LATEST,
+            headers=_request_headers(current),
+            allow_redirects=False,
             timeout=(3, 6),
-        ) as response:
-            if response.status_code == 404:
-                return "No public release yet", None
-            response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, dict):
-                raise ValueError("Invalid release response")
-            tag = str(data["tag_name"]).strip()
+        ) as resp:
+            if resp.status_code not in (301, 302, 303, 307, 308):
+                return False, None
+            location = str(resp.headers.get("Location") or "").strip()
+        match = _REDIRECT_TAG_RE.search(location)
+        if not match:
+            return False, None
+        tag = match.group(1)
         if not is_newer(tag, current):
-            return "You’re up to date", None
+            return True, None
 
-        raw_html = str(data.get("html_url") or "")
-        html_url = raw_html if _is_trusted_release_url(raw_html) else LATEST
+        html_url = f"https://github.com/{REPO}/releases/tag/{tag}"
+        base = f"https://github.com/{REPO}/releases/download/{tag}"
+        checksums_candidate = f"{base}/SHA256SUMS.txt"
         installer_name = ""
         installer_url = ""
         checksums_url = ""
-        assets = data.get("assets")
-        if isinstance(assets, list):
-            for asset in assets:
-                if not isinstance(asset, dict):
-                    continue
-                name = str(asset.get("name") or "").strip()
-                url = str(asset.get("browser_download_url") or "").strip()
-                if not _is_trusted_download_url(url):
-                    continue
-                if _INSTALLER_RE.fullmatch(name):
-                    installer_name = name
-                    installer_url = url
-                elif name.casefold() == "sha256sums.txt":
-                    checksums_url = url
+        try:
+            with requests.get(
+                checksums_candidate,
+                headers=_request_headers(current),
+                timeout=(3, 6),
+            ) as sums_resp:
+                if sums_resp.status_code == 200:
+                    parsed = _parse_installer_from_checksums(sums_resp.text)
+                    if parsed:
+                        installer_name = parsed
+                        installer_url = f"{base}/{parsed}"
+                        checksums_url = checksums_candidate
+        except requests.RequestException:
+            pass
 
-        info = ReleaseInfo(
-            tag=tag,
-            version=tag.lstrip("v"),
-            html_url=html_url,
-            installer_name=installer_name,
-            installer_url=installer_url,
-            checksums_url=checksums_url,
-            notes=str(data.get("body") or "").strip(),
+        return (
+            True,
+            ReleaseInfo(
+                tag=tag,
+                version=tag.lstrip("v"),
+                html_url=html_url,
+                installer_name=installer_name,
+                installer_url=installer_url,
+                checksums_url=checksums_url,
+            ),
         )
-        return f"Version {tag} is available", info
     except (requests.RequestException, ValueError, KeyError, TypeError):
+        return False, None
+
+
+def fetch_latest_release(current: str = __version__) -> tuple[str, ReleaseInfo | None]:
+    """Query GitHub Releases and return `(status_message, ReleaseInfo | None)`."""
+    api_failed = False
+    api_not_found = False
+    api_info: ReleaseInfo | None = None
+    try:
+        with requests.get(
+            f"https://api.github.com/repos/{REPO}/releases/latest",
+            headers=_request_headers(current, accept="application/vnd.github+json"),
+            timeout=(3, 6),
+        ) as response:
+            if response.status_code == 404:
+                api_not_found = True
+            else:
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid release response")
+                tag = str(data["tag_name"]).strip()
+                if is_newer(tag, current):
+                    raw_html = str(data.get("html_url") or "")
+                    html_url = raw_html if _is_trusted_release_url(raw_html) else LATEST
+                    installer_name = ""
+                    installer_url = ""
+                    checksums_url = ""
+                    assets = data.get("assets")
+                    if isinstance(assets, list):
+                        for asset in assets:
+                            if not isinstance(asset, dict):
+                                continue
+                            name = str(asset.get("name") or "").strip()
+                            url = str(asset.get("browser_download_url") or "").strip()
+                            if not _is_trusted_download_url(url):
+                                continue
+                            if _INSTALLER_RE.fullmatch(name):
+                                installer_name = name
+                                installer_url = url
+                            elif name.casefold() == "sha256sums.txt":
+                                checksums_url = url
+
+                    api_info = ReleaseInfo(
+                        tag=tag,
+                        version=tag.lstrip("v"),
+                        html_url=html_url,
+                        installer_name=installer_name,
+                        installer_url=installer_url,
+                        checksums_url=checksums_url,
+                        notes=str(data.get("body") or "").strip(),
+                    )
+                    if api_info.can_auto_update:
+                        return f"Version {tag} is available", api_info
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        api_failed = True
+
+    # Cross-check the non-cached, non-rate-limited web redirect whenever the API
+    # returned up-to-date (could be 60s CDN cache), incomplete assets, or an error.
+    web_ok, web_info = _fetch_latest_via_web_redirect(current)
+    if web_info is not None:
+        if api_info is not None and not web_info.can_auto_update:
+            return f"Version {api_info.tag} is available", api_info
+        return f"Version {web_info.tag} is available", web_info
+    if api_info is not None:
+        return f"Version {api_info.tag} is available", api_info
+    if api_not_found:
+        return "No public release yet", None
+    if api_failed and not web_ok:
         return "Can’t reach GitHub. Check your connection and retry.", None
+    return "You’re up to date", None
 
 
 def check_release() -> tuple[str, bool]:

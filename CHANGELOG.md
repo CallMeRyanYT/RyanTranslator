@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.1.2 — Permanent Output Volume Recovery & Cache-Proof Auto-Updater
+
+- Fixed missing **OUTPUT LEVEL** / dead loopback capture permanently:
+  - Blocked accidental mouse-wheel scrolling on all dropdowns and sliders inside scrollable settings tabs (**Audio & AI**, **Overlay**, **Voice Studio**) so scrolling never silently flips **Output device**, **Whisper model**, or sliders.
+  - Sorted loopback endpoints so the Windows default playback device is always listed first, real speakers/headsets next, and virtual endpoints (`Steam Streaming`, `VB-Cable`) last, and labeled index 0 with the active default device name.
+  - Added automatic `v5` config recovery for configs previously wheel-scrolled onto a virtual loopback endpoint (`Steam Streaming`, `VB-Cable`).
+  - Added a Windows Core Audio (`IAudioMeterInformation`) silent-stall self-healing watchdog that automatically reopens wedged WASAPI loopback streams, plus live wrong-device detection with a one-click **Use default output** button on **Live Feed**.
+  - Made **Output device** changes apply live without stopping subtitles or reloading Whisper, and fixed a `pause_requested` race condition during PortAudio refresh in both subtitle loopback and voice mic workers.
+- Fixed false **"You're up to date"** update checks permanently:
+  - Added `Cache-Control: no-cache`, `Pragma: no-cache`, and `User-Agent` headers to GitHub update requests.
+  - Added a zero-rate-limit, non-cached web redirect fallback (`github.com/.../releases/latest` + `SHA256SUMS.txt`) to defeat GitHub API's 60-second CDN cache and 60 req/hr unauthenticated rate limits.
+  - Added a 30-minute background update check timer, auto-check when enabling startup checks, and visible `checked HH:MM:SS` feedback in **Shortcuts → Updates**.
+
 ## v2.1.1 — Smooth Subtitles & Upper-Slot Fixes
 
 - Made subtitles smooth and final-only by default (`overlay.live_drafts = False`) so each utterance appears cleanly once instead of visibly rewriting ~10 times per sentence; added an optional **"Show live draft previews while speaking"** checkbox in the **Overlay** tab.

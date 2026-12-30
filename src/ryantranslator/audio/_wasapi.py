@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from ctypes import POINTER, WINFUNCTYPE, byref
-from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, ULONG, WORD
+from ctypes.wintypes import BOOL, DWORD, FLOAT, HANDLE, LPCWSTR, ULONG, WORD
 from uuid import UUID
 
 _PTR = ct.c_void_p
@@ -17,6 +17,7 @@ _IID_CLIENT = UUID("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2").bytes_le
 _IID_CAPTURE = UUID("c8adbd64-e71e-48a0-a4de-185c395cd317").bytes_le
 _CLSID_ENUMERATOR = UUID("bcde0395-e52f-467c-8e3d-c4579291692e").bytes_le
 _IID_ENUMERATOR = UUID("a95664d2-9614-4f35-a746-de8db63617e6").bytes_le
+_IID_METER = UUID("c02216f6-8c67-4b5b-9d00-d008e73e0064").bytes_le
 _HANDLER_IIDS = {
     UUID("00000000-0000-0000-c000-000000000046").bytes_le,  # IUnknown
     UUID("94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90").bytes_le,  # IAgileObject
@@ -60,6 +61,8 @@ _ole.CoCreateInstance.argtypes = [_PTR, _PTR, DWORD, _PTR, POINTER(_PTR)]
 _ole.CoCreateInstance.restype = _HR
 _ole.CoTaskMemFree.argtypes = [_PTR]
 _ole.CoTaskMemFree.restype = None
+_ole.PropVariantClear.argtypes = [_PTR]
+_ole.PropVariantClear.restype = _HR
 _activate = ct.WinDLL("mmdevapi").ActivateAudioInterfaceAsync
 _activate.argtypes = [LPCWSTR, _PTR, POINTER(_BlobVariant), _PTR, POINTER(_PTR)]
 _activate.restype = _HR
@@ -297,6 +300,107 @@ def audio_endpoints_fingerprint() -> frozenset[tuple[str, str]]:
 
 class _PropertyKey(ct.Structure):
     _fields_ = [("fmtid", ct.c_byte * 16), ("pid", DWORD)]
+
+
+class _PropVariant(ct.Structure):
+    _fields_ = [
+        ("vt", WORD),
+        ("r1", WORD),
+        ("r2", WORD),
+        ("r3", WORD),
+        ("val", _PTR),
+        ("pad", _PTR),
+    ]
+
+
+_PKEY_FRIENDLY_NAME = _PropertyKey(
+    (ct.c_byte * 16)(*UUID("a45c254e-df1c-4efd-8020-67d146a850e0").bytes_le), 14
+)
+
+
+def _device_friendly_name(device: _PTR) -> str:
+    store = _PTR()
+    if _method(device, 4, DWORD, POINTER(_PTR))(device, 0, byref(store)) < 0 or not store:
+        return ""
+    pv = _PropVariant()
+    try:
+        hr = _method(store, 5, POINTER(_PropertyKey), POINTER(_PropVariant))(
+            store, byref(_PKEY_FRIENDLY_NAME), byref(pv)
+        )
+        if hr >= 0 and pv.vt == 31 and pv.val:
+            return ct.wstring_at(pv.val)
+        return ""
+    finally:
+        _ole.PropVariantClear(byref(pv))
+        _release(store)
+
+
+def _device_peak(device: _PTR) -> float:
+    meter = _PTR()
+    hr = _method(device, 3, _PTR, DWORD, _PTR, POINTER(_PTR))(
+        device, _IID_METER, 23, None, byref(meter)
+    )
+    if hr < 0 or not meter:
+        return 0.0
+    try:
+        peak = FLOAT()
+        if _method(meter, 3, POINTER(FLOAT))(meter, byref(peak)) >= 0:
+            return max(0.0, float(peak.value))
+        return 0.0
+    finally:
+        _release(meter)
+
+
+def default_render_info() -> tuple[str, float]:
+    """Return `(friendly_name, peak)` for the current default Windows playback device."""
+    if sys.platform != "win32":
+        return "", 0.0
+    with _apartment(), ExitStack() as cleanup:
+        devices = _PTR()
+        _check(_ole.CoCreateInstance(_CLSID_ENUMERATOR, None, 1, _IID_ENUMERATOR, byref(devices)))
+        cleanup.callback(_release, devices)
+        device = _PTR()
+        default = _method(devices, 4, DWORD, DWORD, POINTER(_PTR))
+        if default(devices, 0, 0, byref(device)) < 0 or not device:
+            return "", 0.0
+        cleanup.callback(_release, device)
+        return _device_friendly_name(device), _device_peak(device)
+
+
+def render_peak(device_name: str = "") -> float:
+    """Return the live Core Audio peak meter (0..1) for `device_name` or the default playback device."""
+    if sys.platform != "win32":
+        return 0.0
+    target = device_name.strip()
+    if not target:
+        return default_render_info()[1]
+
+    from .devices import normalize_device_name
+
+    norm_target = normalize_device_name(target)
+    with _apartment(), ExitStack() as cleanup:
+        devices = _PTR()
+        _check(_ole.CoCreateInstance(_CLSID_ENUMERATOR, None, 1, _IID_ENUMERATOR, byref(devices)))
+        cleanup.callback(_release, devices)
+        collection = _PTR()
+        enum = _method(devices, 3, DWORD, DWORD, POINTER(_PTR))
+        if enum(devices, 0, 1, byref(collection)) < 0 or not collection:
+            return 0.0
+        cleanup.callback(_release, collection)
+        count = DWORD()
+        _check(_method(collection, 3, POINTER(DWORD))(collection, byref(count)))
+        item = _method(collection, 4, DWORD, POINTER(_PTR))
+        for i in range(count.value):
+            dev = _PTR()
+            if item(collection, i, byref(dev)) < 0 or not dev:
+                continue
+            try:
+                name = _device_friendly_name(dev)
+                if name and normalize_device_name(name) == norm_target:
+                    return _device_peak(dev)
+            finally:
+                _release(dev)
+        return 0.0
 
 
 class _NotifyClient(ct.Structure):

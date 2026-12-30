@@ -67,7 +67,21 @@ class Session(QObject):
         self._ring = None
         self._workers = []
         self._stream_lock = Lock()
+        self._output_lock = Lock()
+        self._output_reconfigure = Event()
         self.thread = Thread(target=self._run, name="inference", daemon=True)
+
+    def _current_output_spec(self):
+        with self._output_lock:
+            return deepcopy(self.config.output_device)
+
+    def switch_output_device(self, spec) -> None:
+        from ryantranslator.audio import get_device_manager
+
+        with self._output_lock:
+            self.config.output_device = deepcopy(spec)
+        self._output_reconfigure.set()
+        get_device_manager().notify_device_change()
 
     def _reset_stream(self):
         self.generation += 1
@@ -217,6 +231,8 @@ class Session(QObject):
             device_name=cfg.output_device.device_name,
             host_api_name=cfg.output_device.host_api_name,
             process_name=cfg.process_name if process else "",
+            target_getter=self._current_output_spec,
+            reconfigure=self._output_reconfigure,
         )
         if not self.stop.is_set():
             raise RuntimeError("The output stream closed. Refresh the devices and start again.")

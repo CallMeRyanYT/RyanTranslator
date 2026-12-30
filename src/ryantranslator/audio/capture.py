@@ -13,7 +13,14 @@ import psutil
 import pyaudiowpatch as pa
 
 from . import _wasapi
-from .devices import DEFAULT_HOST_API, DeviceInfo, DeviceSpec, match_device
+from .devices import (
+    DEFAULT_HOST_API,
+    DeviceInfo,
+    DeviceSpec,
+    friendly_device_label,
+    match_device,
+    normalize_device_name,
+)
 from .manager import (
     AudioDeviceManager,
     StreamController,
@@ -163,6 +170,27 @@ def _safe_render_endpoints(default_only: bool) -> frozenset[str] | None:
         return None
 
 
+def _safe_render_peak(device_name: str = "") -> float:
+    try:
+        return _wasapi.render_peak(device_name)
+    except Exception:
+        return 0.0
+
+
+def _safe_default_render_info() -> tuple[str, float]:
+    try:
+        return _wasapi.default_render_info()
+    except Exception:
+        return "", 0.0
+
+
+def _has_pcm_signal(packet: bytes) -> bool:
+    if len(packet) < 2:
+        return False
+    samples = np.frombuffer(packet, dtype="<i2")
+    return bool(samples.size and int(np.max(np.abs(samples))) > 16)
+
+
 def _system(audio, device, stop, on_audio):
     rate = int(device["defaultSampleRate"])
     channels = int(device["maxInputChannels"])
@@ -170,6 +198,20 @@ def _system(audio, device, stop, on_audio):
     packets: Queue[bytes] = Queue(maxsize=16)
     pause = getattr(_stream_context, "pause", None)
     stream_ref = getattr(_stream_context, "stream_ref", None)
+    on_status = getattr(_stream_context, "on_status", None)
+    base_status = getattr(_stream_context, "base_status", "")
+    preferred_name = getattr(_stream_context, "preferred_name", "")
+    reconfigure = getattr(_stream_context, "reconfigure", None)
+    peak_fn = getattr(_stream_context, "peak_fn", None)
+    default_info_fn = getattr(_stream_context, "default_info_fn", None)
+    check_interval = float(getattr(_stream_context, "check_interval", 1.0))
+    stall_seconds = float(getattr(_stream_context, "stall_seconds", 2.5))
+    wrong_device_seconds = float(getattr(_stream_context, "wrong_device_seconds", 3.0))
+    real_pa = isinstance(audio, pa.PyAudio)
+    if peak_fn is None and real_pa:
+        peak_fn = _safe_render_peak
+    if default_info_fn is None and real_pa:
+        default_info_fn = _safe_default_render_info
 
     def receive(data, frames, timing, flags):
         try:
@@ -192,19 +234,35 @@ def _system(audio, device, stop, on_audio):
         stream_ref[0] = stream
     failed = False
     try:
-        # PortAudio may remain active after USB unplug. Watch Core Audio too.
+        # PortAudio may remain active after USB unplug or stall silently. Watch Core Audio too.
         endpoints = _safe_render_endpoints(False)
         default = _safe_render_endpoints(True)
-        next_check = time.monotonic() + 1.0
+        now = time.monotonic()
+        last_signal = now
+        next_check = now + check_interval
+        stall_hits = 0
+        wrong_hits = 0
+        wrong_notified = False
         while not stop.is_set():
-            if pause is not None and pause.is_set():
+            if (pause is not None and pause.is_set()) or (
+                reconfigure is not None and reconfigure.is_set()
+            ):
                 return
             try:
                 packet = packets.get(timeout=0.032)
             except Empty:
                 packet = b""
+            now = time.monotonic()
+            if packet and _has_pcm_signal(packet):
+                last_signal = now
+                stall_hits = 0
+                wrong_hits = 0
+                if wrong_notified:
+                    wrong_notified = False
+                    if on_status is not None and base_status:
+                        on_status(base_status)
             sink.push(packet)
-            if time.monotonic() >= next_check:
+            if now >= next_check:
                 if not stream.is_active():
                     failed = True
                     raise OSError("Audio device stopped")
@@ -217,7 +275,47 @@ def _system(audio, device, stop, on_audio):
                 ):
                     failed = True
                     raise OSError("Audio devices changed")
-                next_check = time.monotonic() + 1.0
+
+                silent_for = now - last_signal
+                if peak_fn is not None and silent_for >= stall_seconds:
+                    ep_peak = peak_fn(device["name"] if preferred_name else "")
+                    if ep_peak >= 0.015:
+                        stall_hits += 1
+                        if stall_hits >= 2:
+                            logging.warning(
+                                "WASAPI loopback stalled on %s while endpoint is active (peak=%.3f); reopening",
+                                device["name"],
+                                ep_peak,
+                            )
+                            failed = True
+                            raise OSError("WASAPI loopback stream stalled")
+                    else:
+                        stall_hits = 0
+
+                if (
+                    preferred_name
+                    and default_info_fn is not None
+                    and on_status is not None
+                    and silent_for >= wrong_device_seconds
+                ):
+                    def_name, def_peak = default_info_fn()
+                    if (
+                        def_name
+                        and def_peak >= 0.015
+                        and normalize_device_name(def_name)
+                        != normalize_device_name(device["name"])
+                    ):
+                        wrong_hits += 1
+                        if wrong_hits >= 2 and not wrong_notified:
+                            wrong_notified = True
+                            on_status(
+                                f"No audio on {friendly_device_label(device['name'])} — "
+                                f"sound is playing on {friendly_device_label(def_name)}"
+                            )
+                    else:
+                        wrong_hits = 0
+
+                next_check = now + check_interval
     except Exception:
         failed = True
         raise
@@ -250,6 +348,13 @@ def capture(
     process_name: str = "",
     manager: AudioDeviceManager | None = None,
     poll_interval: float = 1.5,
+    target_getter: Callable[[], DeviceSpec | None] | None = None,
+    reconfigure: threading.Event | None = None,
+    peak_fn: Callable[[str], float] | None = None,
+    default_info_fn: Callable[[], tuple[str, float]] | None = None,
+    check_interval: float = 1.0,
+    stall_seconds: float = 2.5,
+    wrong_device_seconds: float = 3.0,
 ) -> None:
     """Blocking worker entry point coordinated with AudioDeviceManager for hot-plug recovery."""
     if stop.is_set():
@@ -273,6 +378,24 @@ def capture(
     legacy_index = device_index if not preferred_name else None
     last_name = preferred_name
 
+    def _sync_target() -> None:
+        nonlocal preferred_name, preferred_spec, legacy_index, last_name, waiting_label
+        if target_getter is None:
+            return
+        spec = target_getter()
+        new_name = spec.device_name.strip() if spec else ""
+        new_api = (spec.host_api_name if spec else "") or DEFAULT_HOST_API
+        if new_name != preferred_name or (
+            preferred_spec is not None and preferred_spec.host_api_name != new_api
+        ):
+            preferred_name = new_name
+            preferred_spec = DeviceSpec(new_name, new_api, "loopback") if new_name else None
+            legacy_index = None
+            last_name = new_name
+            waiting_label = ""
+
+    pause_lock = threading.Lock()
+    pause_seq = 0
     pause_requested = threading.Event()
     paused_ack = threading.Event()
     paused_ack.set()
@@ -282,17 +405,21 @@ def capture(
     active_stream_ref: list = [None]
 
     def _pause(timeout: float) -> bool:
+        nonlocal pause_seq
         if closed.is_set() or stop.is_set():
             return False
-        resume_event.clear()
-        pause_requested.set()
+        with pause_lock:
+            pause_seq += 1
+            resume_event.clear()
+            pause_requested.set()
         if not paused_ack.wait(timeout):
             close_stream_safely(active_stream_ref[0], abort=True, timeout=0.5)
         return not closed.is_set() and not stop.is_set()
 
     def _resume(_snapshot) -> None:
-        pause_requested.clear()
-        resume_event.set()
+        with pause_lock:
+            pause_requested.clear()
+            resume_event.set()
 
     controller = StreamController("subtitle_loopback", "pyaudiowpatch", _pause, _resume)
     mgr.register_stream(controller)
@@ -300,6 +427,10 @@ def capture(
 
     try:
         while not stop.is_set():
+            if reconfigure is not None and reconfigure.is_set():
+                reconfigure.clear()
+                _sync_target()
+
             if pause_requested.is_set():
                 paused_ack.set()
                 while not stop.is_set() and not resume_event.wait(0.05):
@@ -358,10 +489,12 @@ def capture(
                 if waiting_label != label:
                     waiting_label = label
                     on_status(f"Waiting for {label} to reconnect...")
-                new_rev = mgr.wait_for_refresh(attempt_rev, stop, timeout=poll_interval)
+                new_rev = mgr.wait_for_refresh(
+                    attempt_rev, stop, timeout=poll_interval, wake=reconfigure
+                )
                 if stop.is_set():
                     return
-                if pause_requested.is_set():
+                if pause_requested.is_set() or (reconfigure is not None and reconfigure.is_set()):
                     continue
                 if new_rev == attempt_rev:
                     with mgr.lock:
@@ -378,25 +511,39 @@ def capture(
                     waiting_label = label
                     on_status(f"Waiting for {label} to reconnect...")
                 rev = mgr.revision
-                mgr.wait_for_refresh(rev, stop, timeout=poll_interval)
+                mgr.wait_for_refresh(rev, stop, timeout=poll_interval, wake=reconfigure)
                 continue
 
             waiting_label = ""
-            on_status(f"{fallback}System • {device['name']}")
+            base_status = f"{fallback}System • {device['name']}"
+            on_status(base_status)
+            with pause_lock:
+                iter_pause_seq = pause_seq
             paused_ack.clear()
             _stream_context.pause = pause_requested
             _stream_context.stream_ref = active_stream_ref
+            _stream_context.on_status = on_status
+            _stream_context.base_status = base_status
+            _stream_context.preferred_name = preferred_name
+            _stream_context.reconfigure = reconfigure
+            _stream_context.peak_fn = peak_fn
+            _stream_context.default_info_fn = default_info_fn
+            _stream_context.check_interval = check_interval
+            _stream_context.stall_seconds = stall_seconds
+            _stream_context.wrong_device_seconds = wrong_device_seconds
             try:
                 _system(audio, device, stop, on_audio)
             except (OSError, LookupError, ValueError) as exc:
                 if stop.is_set():
                     return
-                if pause_requested.is_set():
+                if (
+                    pause_requested.is_set()
+                    or pause_seq != iter_pause_seq
+                    or (reconfigure is not None and reconfigure.is_set())
+                ):
                     continue
                 logging.warning("Loopback stream interrupted: %s", exc)
                 if preferred_name:
-                    waiting_label = preferred_name
-                    on_status(f"Waiting for {preferred_name} to reconnect...")
                     rev = mgr.revision
                     with mgr.lock:
                         try:
@@ -414,7 +561,12 @@ def capture(
                         except Exception:
                             still_present = False
                     if not still_present:
-                        mgr.wait_for_refresh(rev, stop, timeout=poll_interval)
+                        waiting_label = preferred_name
+                        on_status(f"Waiting for {preferred_name} to reconnect...")
+                        mgr.wait_for_refresh(rev, stop, timeout=poll_interval, wake=reconfigure)
+                    else:
+                        on_status(f"Reconnecting to {friendly_device_label(preferred_name)}…")
+                        stop.wait(0.2)
                 else:
                     on_status("Reconnecting to system output…")
                     with mgr.lock:
@@ -425,12 +577,24 @@ def capture(
                     stop.wait(0.25)
                 continue
             else:
-                if pause_requested.is_set():
+                if stop.is_set():
+                    return
+                if (
+                    pause_requested.is_set()
+                    or pause_seq != iter_pause_seq
+                    or (reconfigure is not None and reconfigure.is_set())
+                ):
                     continue
                 return
             finally:
                 _stream_context.pause = None
                 _stream_context.stream_ref = None
+                _stream_context.on_status = None
+                _stream_context.base_status = ""
+                _stream_context.preferred_name = ""
+                _stream_context.reconfigure = None
+                _stream_context.peak_fn = None
+                _stream_context.default_info_fn = None
                 active_stream_ref[0] = None
                 paused_ack.set()
     finally:

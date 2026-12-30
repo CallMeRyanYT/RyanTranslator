@@ -4,7 +4,7 @@ import ctypes
 import logging
 import time
 from copy import deepcopy
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 import numpy as np
 import soxr
@@ -114,6 +114,8 @@ class VoiceService(QObject):
         preferred_cable = cfg.cable_name
         waiting_label = ""
 
+        pause_lock = Lock()
+        pause_seq = 0
         pause_requested = Event()
         paused_ack = Event()
         paused_ack.set()
@@ -123,10 +125,13 @@ class VoiceService(QObject):
         active_stream_ref: list = [None, None]  # [context_manager, stream]
 
         def _pause(timeout: float) -> bool:
+            nonlocal pause_seq
             if closed.is_set() or self.stop.is_set():
                 return False
-            resume_event.clear()
-            pause_requested.set()
+            with pause_lock:
+                pause_seq += 1
+                resume_event.clear()
+                pause_requested.set()
             if not paused_ack.wait(timeout):
                 gate.mute_disconnect()
                 close_stream_safely(
@@ -138,8 +143,9 @@ class VoiceService(QObject):
             return not closed.is_set() and not self.stop.is_set()
 
         def _resume(_snapshot) -> None:
-            pause_requested.clear()
-            resume_event.set()
+            with pause_lock:
+                pause_requested.clear()
+                resume_event.set()
 
         controller = StreamController("voice_mic", "sounddevice", _pause, _resume)
         self.manager.register_stream(controller)
@@ -162,6 +168,8 @@ class VoiceService(QObject):
                 disconnected = False
                 aborted = False
                 attempt_rev = self.manager.revision
+                with pause_lock:
+                    iter_pause_seq = pause_seq
 
                 try:
                     stream_cm = (
@@ -306,7 +314,7 @@ class VoiceService(QObject):
                             self.status.emit(f"Mic live • Hold {cfg.ptt_key} to translate")
                         old = gate.state
                 except Exception as exc:
-                    if not self.stop.is_set() and not pause_requested.is_set():
+                    if not self.stop.is_set() and not pause_requested.is_set() and pause_seq == iter_pause_seq:
                         logging.warning("Voice mic stream interrupted: %s", exc)
                         disconnected = True
                         aborted = True
@@ -314,7 +322,7 @@ class VoiceService(QObject):
                     if disconnected:
                         gate.mute_disconnect()
                         aborted = True
-                    elif pause_requested.is_set():
+                    elif pause_requested.is_set() or pause_seq != iter_pause_seq:
                         gate.set_muted(True)
                     close_stream_safely(
                         stream, abort=aborted, timeout=1.0, context_manager=stream_cm
@@ -325,7 +333,7 @@ class VoiceService(QObject):
 
                 if self.stop.is_set():
                     break
-                if pause_requested.is_set():
+                if pause_requested.is_set() or pause_seq != iter_pause_seq:
                     continue
                 if disconnected:
                     self.reconnecting = True

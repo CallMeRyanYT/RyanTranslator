@@ -10,6 +10,7 @@ from .devices import (
     friendly_device_label,
     is_cable_input,
     is_loopback_endpoint,
+    is_virtual_playback_endpoint,
     match_device,
     normalize_device_name,
 )
@@ -44,6 +45,7 @@ __all__ = [
     "get_device_manager",
     "is_cable_input",
     "is_loopback_endpoint",
+    "is_virtual_playback_endpoint",
     "list_devices",
     "list_processes",
     "match_device",

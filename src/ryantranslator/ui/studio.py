@@ -3,9 +3,9 @@
 from copy import deepcopy
 from threading import Event
 
-from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QCheckBox, QFileDialog, QLineEdit, QSlider
+from PySide6.QtWidgets import QCheckBox, QFileDialog, QLineEdit
 
 from ryantranslator.audio.devices import DEFAULT_HOST_API, DeviceInfo, DeviceSpec, match_device
 from ryantranslator.core.hotkeys import HOLD
@@ -13,7 +13,7 @@ from ryantranslator.voice_mic import router
 from ryantranslator.voice_mic.service import VoiceService, background
 from ryantranslator.voice_mic.tts import read_audio, save_sample
 
-from .preferences import combo, field
+from .preferences import combo, field, slider
 from .widgets import LevelMeter, button, card, label, page, row
 
 
@@ -79,16 +79,12 @@ class Studio(QObject):
         self.meter = LevelMeter()
         self.meter.setAccessibleName("Microphone level")
         field(controls, "Mic level", self.meter)
-        volume = QSlider(Qt.Orientation.Horizontal)
-        volume.setRange(0, 70)
-        volume.setValue(self.cfg.sidetone)
+        volume = slider(0, 70, self.cfg.sidetone)
         self.percent = label(f"{self.cfg.sidetone}%", "value")
         self.percent.setFixedWidth(42)
         volume.valueChanged.connect(self._volume)
         field(controls, "Local sidetone", volume, self.percent)
-        speed = QSlider(Qt.Orientation.Horizontal)
-        speed.setRange(-20, 40)
-        speed.setValue(self.cfg.voice_speed)
+        speed = slider(-20, 40, self.cfg.voice_speed)
         self.speed_label = label(f"{self.cfg.voice_speed:+d}%", "value")
         self.speed_label.setFixedWidth(48)
         speed.valueChanged.connect(self._speed)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from threading import Event, Thread
 
 from PySide6.QtCore import QObject, Qt, QUrl, Signal
@@ -17,7 +18,13 @@ from PySide6.QtWidgets import (
 )
 
 from ryantranslator import __version__
-from ryantranslator.audio.devices import DEFAULT_HOST_API, DeviceInfo, DeviceSpec, match_device
+from ryantranslator.audio.devices import (
+    DEFAULT_HOST_API,
+    DeviceInfo,
+    DeviceSpec,
+    friendly_device_label,
+    match_device,
+)
 from ryantranslator.core.hotkeys import KEYS
 from ryantranslator.core.updates import (
     LATEST,
@@ -31,8 +38,30 @@ from ryantranslator.core.updates import (
 from .widgets import button, card, label, page, row
 
 
+class _NoWheelComboBox(QComboBox):
+    """Ignore scroll-wheel events when closed so scrolling a settings tab never changes values."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class _NoWheelSlider(QSlider):
+    """Ignore scroll-wheel events so scrolling a settings tab never nudges sliders."""
+
+    def __init__(self, orientation=Qt.Orientation.Horizontal, parent=None):
+        super().__init__(orientation, parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 def combo(choices):
-    box = QComboBox()
+    box = _NoWheelComboBox()
     for title, value in choices:
         box.addItem(title, value)
     box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -40,6 +69,13 @@ def combo(choices):
     box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
     box.setMaxVisibleItems(16)
     return box
+
+
+def slider(low: int, high: int, value: int):
+    control = _NoWheelSlider(Qt.Orientation.Horizontal)
+    control.setRange(low, high)
+    control.setValue(value)
+    return control
 
 
 def field(layout, title, *controls):
@@ -99,11 +135,11 @@ class Preferences(QObject):
         number = label("", "value")
         number.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         number.setFixedWidth(78)
-        slider = QSlider(Qt.Orientation.Horizontal)
-        slider.setMinimumWidth(150)
-        slider.setRange(low // step, high // step)
+        slider_widget = _NoWheelSlider(Qt.Orientation.Horizontal)
+        slider_widget.setMinimumWidth(150)
+        slider_widget.setRange(low // step, high // step)
         obj = self.cfg.overlay if overlay else self.cfg
-        slider.setValue(round(getattr(obj, key) * scale / step))
+        slider_widget.setValue(round(getattr(obj, key) * scale / step))
 
         def refresh(value):
             display = value * step
@@ -114,9 +150,9 @@ class Preferences(QObject):
             setattr(obj, key, (value * step / scale) if scale != 1 else value * step)
             (self.style_changed if overlay else self.changed).emit()
 
-        refresh(slider.value())
-        slider.valueChanged.connect(save)
-        field(layout, title, slider, number)
+        refresh(slider_widget.value())
+        slider_widget.valueChanged.connect(save)
+        field(layout, title, slider_widget, number)
 
     def _audio_page(self, layout):
         capture = card(layout)
@@ -293,6 +329,13 @@ class Preferences(QObject):
                 )
         self.devices = normalized
         box = self.device_box
+        default_dev = next((d for d in normalized if d.is_default), None)
+        default_label = (
+            f"Default playback device ({friendly_device_label(default_dev.name)})"
+            if default_dev is not None
+            else "Default playback device"
+        )
+        box.setItemText(0, default_label)
         while box.count() > 1:
             box.removeItem(box.count() - 1)
         for dev in normalized:
@@ -349,7 +392,10 @@ class Preferences(QObject):
             )
         else:
             self.cfg.output_device = DeviceSpec("", DEFAULT_HOST_API, "loopback")
-        self.changed.emit()
+        if hasattr(self.dashboard, "apply_output_device"):
+            self.dashboard.apply_output_device()
+        else:
+            self.changed.emit()
 
     def _process_selected(self):
         self.cfg.process_id = self.process_box.currentData()
@@ -451,6 +497,7 @@ class Preferences(QObject):
         self.auto_update = self._bind(
             QCheckBox("Automatically check for updates on startup"), "auto_check_updates"
         )
+        self.auto_update.toggled.connect(self._on_auto_update_toggled)
         updates.addWidget(self.auto_update)
         self.update_status = label("Ready to check GitHub", "sub", True)
         self.update_bar = QProgressBar()
@@ -501,9 +548,18 @@ class Preferences(QObject):
             name="updates",
         ).start()
 
+    def _on_auto_update_toggled(self, enabled: bool):
+        if enabled and self.available_release is None and not self._updating:
+            self.check()
+
     def _update(self, text, release):
         self.available_release = release
-        self.update_status.setText(text)
+        status = (
+            f"{text}  ·  checked {datetime.now():%H:%M:%S}"
+            if release is None and text == "You’re up to date"
+            else text
+        )
+        self.update_status.setText(status)
         has_release = release is not None
         can_install = bool(has_release and release.can_auto_update)
         self.open_button.setVisible(has_release)

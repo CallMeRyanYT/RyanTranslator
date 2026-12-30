@@ -141,14 +141,15 @@ class _FakePyAudioInstance:
 
 
 class _FakePyAudioModule:
-    def __init__(self, loopbacks, events=None):
+    def __init__(self, loopbacks, events=None, *, default_idx=None):
         self.loopbacks = list(loopbacks)
         self.events = events if events is not None else []
+        self.default_idx = default_idx
         self.instances: list[_FakePyAudioInstance] = []
 
     def PyAudio(self):
         self.events.append("pa.PyAudio")
-        inst = _FakePyAudioInstance(self.loopbacks, self.events)
+        inst = _FakePyAudioInstance(self.loopbacks, self.events, default_idx=self.default_idx)
         self.instances.append(inst)
         return inst
 
@@ -794,3 +795,278 @@ def test_simultaneous_subtitle_and_voice_streams_pause_and_resume_on_refresh(mon
         v.thread.join(timeout=3.0)
         mgr.close()
     assert not sub_thread.is_alive() and not v.thread.is_alive()
+
+
+def test_loopbacks_sorted_default_physical_then_virtual_and_wheel_guarded(monkeypatch, tmp_path):
+    from PySide6.QtCore import QPoint, QPointF
+    from PySide6.QtGui import QWheelEvent
+
+    from ryantranslator.audio.devices import is_virtual_playback_endpoint
+
+    assert is_virtual_playback_endpoint("Speakers (Steam Streaming Microphone) [Loopback]")
+    assert is_virtual_playback_endpoint("CABLE Input (VB-Audio Virtual Cable) [Loopback]")
+    assert not is_virtual_playback_endpoint("Speakers (11- AQIRYS Carina Headset) [Loopback]")
+
+    # Config v3/v4 migration automatically recovers accidental virtual output selection.
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "settings_version": 3,
+                "output_device": {
+                    "device_name": "Speakers (Steam Streaming Microphone) [Loopback]",
+                    "host_api_name": "Windows WASAPI",
+                    "direction": "loopback",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    migrated = Config.load(cfg_path)
+    assert migrated.settings_version == 5
+    assert migrated.output_device.device_name == ""
+
+    # Explicit v5 choice is preserved.
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "settings_version": 5,
+                "output_device": {
+                    "device_name": "Speakers (Realtek(R) Audio) [Loopback]",
+                    "host_api_name": "Windows WASAPI",
+                    "direction": "loopback",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    explicit = Config.load(cfg_path)
+    assert explicit.output_device.device_name == "Speakers (Realtek(R) Audio) [Loopback]"
+
+    # AudioDeviceManager sorts default playback FIRST, real speakers next, virtual endpoints LAST.
+    fake_sd = _FakeSoundDevice([], default_in=-1, default_out=-1)
+    fake_pa = _FakePyAudioModule(
+        [
+            {
+                "index": 40,
+                "name": "Speakers (Steam Streaming Microphone) [Loopback]",
+                "isLoopbackDevice": True,
+                "maxInputChannels": 2,
+                "defaultSampleRate": 48000,
+                "hostApi": 0,
+            },
+            {
+                "index": 41,
+                "name": "CABLE Input (VB-Audio Virtual Cable) [Loopback]",
+                "isLoopbackDevice": True,
+                "maxInputChannels": 2,
+                "defaultSampleRate": 48000,
+                "hostApi": 0,
+            },
+            {
+                "index": 42,
+                "name": "Speakers (Realtek(R) Audio) [Loopback]",
+                "isLoopbackDevice": True,
+                "maxInputChannels": 2,
+                "defaultSampleRate": 48000,
+                "hostApi": 0,
+            },
+            {
+                "index": 45,
+                "name": "Speakers (11- AQIRYS Carina Headset) [Loopback]",
+                "isLoopbackDevice": True,
+                "maxInputChannels": 2,
+                "defaultSampleRate": 48000,
+                "hostApi": 0,
+            },
+        ],
+        default_idx=45,
+    )
+    mgr = AudioDeviceManager(reinit_delay=0.0, sd_module=fake_sd, pa_module=fake_pa)
+    snap, _ = mgr.refresh(reason="manual")
+    assert [d.name for d in snap.loopbacks] == [
+        "Speakers (11- AQIRYS Carina Headset) [Loopback]",
+        "Speakers (Realtek(R) Audio) [Loopback]",
+        "Speakers (Steam Streaming Microphone) [Loopback]",
+        "CABLE Input (VB-Audio Virtual Cable) [Loopback]",
+    ]
+
+    # Wheel events on combos must NEVER silently flip Output device when scrolling settings.
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = Dashboard(Config(visible=False), interactive=False, audio_manager=mgr)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    try:
+        window.prefs.apply_snapshot(snap)
+        app.processEvents()
+        assert window.prefs.device_box.currentIndex() == 0
+        assert "AQIRYS Carina Headset" in window.prefs.device_box.itemText(0)
+
+        wheel = QWheelEvent(
+            QPointF(5, 5),
+            QPointF(5, 5),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(window.prefs.device_box, wheel)
+        app.processEvents()
+        assert window.prefs.device_box.currentIndex() == 0
+        assert window.cfg.output_device.device_name == ""
+
+        # "No audio on ..." status reveals one-click recovery button to switch back to default.
+        window.cfg.output_device = DeviceSpec(
+            "Speakers (Steam Streaming Microphone) [Loopback]", "Windows WASAPI", "loopback"
+        )
+        window.session = type("Stub", (), {"stop": threading.Event(), "prepare_only": False, "switch_output_device": lambda self, spec: None})()
+        window._listening(
+            "No audio on Steam Streaming Microphone — sound is playing on AQIRYS Carina Headset"
+        )
+        app.processEvents()
+        assert not window.use_default_button.isHidden()
+        window.use_default_button.click()
+        app.processEvents()
+        assert window.cfg.output_device.device_name == ""
+        assert window.prefs.device_box.currentIndex() == 0
+        assert window.use_default_button.isHidden()
+    finally:
+        window.session = None
+        window.save_timer.stop()
+        window._cleanup_audio_hooks()
+        window.overlay.close()
+        window.hide()
+        window.deleteLater()
+        app.processEvents()
+        mgr.close()
+
+
+def test_loopback_silent_stall_self_heals_and_wrong_device_live_switches(monkeypatch):
+    import importlib
+
+    capture_mod = importlib.import_module("ryantranslator.audio.capture")
+
+    monkeypatch.setattr(capture_mod, "_safe_render_endpoints", lambda _d: frozenset({"ep1"}))
+
+    class _SilentActiveStream:
+        def __init__(self, idx):
+            self.idx = idx
+            self.closed = False
+
+        def is_active(self):
+            return not self.closed
+
+        def stop_stream(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    opened_indices: list[int] = []
+    steam_dev = {
+        "index": 40,
+        "name": "Speakers (Steam Streaming Microphone) [Loopback]",
+        "isLoopbackDevice": True,
+        "maxInputChannels": 2,
+        "defaultSampleRate": 48000,
+        "hostApi": 0,
+    }
+    headset_dev = {
+        "index": 45,
+        "name": "Speakers (11- AQIRYS Carina Headset) [Loopback]",
+        "isLoopbackDevice": True,
+        "maxInputChannels": 2,
+        "defaultSampleRate": 48000,
+        "hostApi": 0,
+    }
+
+    class _OpeningPyAudio(_FakePyAudioModule):
+        def PyAudio(self):
+            inst = super().PyAudio()
+
+            def _open(**kwargs):
+                idx = kwargs["input_device_index"]
+                opened_indices.append(idx)
+                return _SilentActiveStream(idx)
+
+            inst.open = _open
+            return inst
+
+    fake_sd = _FakeSoundDevice([], default_in=-1, default_out=-1)
+    fake_pa = _OpeningPyAudio([steam_dev, headset_dev], default_idx=45)
+    mgr = AudioDeviceManager(reinit_delay=0.0, sd_module=fake_sd, pa_module=fake_pa)
+
+    # 1) Silent-stall self-healing: endpoint peak is active while PortAudio sends 0 packets -> auto-reopens!
+    stop = threading.Event()
+    statuses: list[str] = []
+    t = threading.Thread(
+        target=capture,
+        args=(None, None, stop, lambda _c: None, statuses.append),
+        kwargs={
+            "manager": mgr,
+            "peak_fn": lambda _name: 0.25,
+            "default_info_fn": lambda: ("Speakers (11- AQIRYS Carina Headset)", 0.25),
+            "check_interval": 0.04,
+            "stall_seconds": 0.05,
+            "wrong_device_seconds": 10.0,
+        },
+        daemon=True,
+    )
+    t.start()
+    try:
+        _wait_for(lambda: len(opened_indices) >= 2)
+        assert opened_indices[:2] == [45, 45]
+        assert len(fake_pa.instances) >= 2
+    finally:
+        stop.set()
+        t.join(timeout=3.0)
+    assert not t.is_alive()
+
+    # 2) Wrong pinned device + live hot-switch back to default without restarting session!
+    opened_indices.clear()
+    statuses.clear()
+    stop2 = threading.Event()
+    reconfigure = threading.Event()
+    target = [DeviceSpec(steam_dev["name"], "Windows WASAPI", "loopback")]
+    t2 = threading.Thread(
+        target=capture,
+        args=(None, None, stop2, lambda _c: None, statuses.append),
+        kwargs={
+            "device_name": steam_dev["name"],
+            "manager": mgr,
+            "target_getter": lambda: target[0],
+            "reconfigure": reconfigure,
+            "peak_fn": lambda _name: 0.0,
+            "default_info_fn": lambda: ("Speakers (11- AQIRYS Carina Headset)", 0.30),
+            "check_interval": 0.04,
+            "stall_seconds": 10.0,
+            "wrong_device_seconds": 0.05,
+        },
+        daemon=True,
+    )
+    t2.start()
+    try:
+        _wait_for(
+            lambda: any(
+                "No audio on Steam Streaming Microphone — sound is playing on AQIRYS Carina Headset"
+                in s
+                for s in statuses
+            )
+        )
+        assert opened_indices == [40]
+
+        # Live switch to default playback device!
+        target[0] = DeviceSpec("", "Windows WASAPI", "loopback")
+        reconfigure.set()
+        mgr.notify_device_change()
+
+        _wait_for(lambda: 45 in opened_indices)
+        assert any("Speakers (11- AQIRYS Carina Headset) [Loopback]" in s for s in statuses)
+    finally:
+        stop2.set()
+        t2.join(timeout=3.0)
+        mgr.close()
+    assert not t2.is_alive()

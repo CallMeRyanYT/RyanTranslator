@@ -15,11 +15,24 @@ from ryantranslator.ui.dashboard import Dashboard
 
 
 class _FakeResponse:
-    def __init__(self, *, json_data=None, body: bytes = b"", status_code: int = 200):
+    def __init__(
+        self,
+        *,
+        json_data=None,
+        body: bytes = b"",
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+    ):
         self._json = json_data
         self._body = body
         self.status_code = status_code
         self.headers = {"Content-Length": str(len(body))}
+        if headers:
+            self.headers.update(headers)
+
+    @property
+    def text(self) -> str:
+        return self._body.decode("utf-8", errors="replace")
 
     def __enter__(self):
         return self
@@ -91,6 +104,55 @@ def test_fetch_latest_release_extracts_verified_setup_and_checksums(monkeypatch)
 
     up_to_date_msg, none_info = updates.fetch_latest_release(current="2.2.0")
     assert up_to_date_msg == "You’re up to date" and none_info is None
+
+
+def test_fetch_latest_release_defeats_stale_api_cache_and_rate_limit(monkeypatch):
+    seen_headers = []
+    sha = "c" * 64
+    sums_body = f"{sha}  RyanTranslator-v2.1.1-Setup.exe\n".encode("ascii")
+
+    # 1) API returns stale cached v2.1.0, while web redirect already points to v2.1.1.
+    def stale_api_get(url, **kwargs):
+        seen_headers.append(kwargs.get("headers") or {})
+        if "api.github.com" in url:
+            return _FakeResponse(json_data={"tag_name": "v2.1.0", "assets": []})
+        if url == updates.LATEST:
+            return _FakeResponse(
+                status_code=302,
+                headers={"Location": f"https://github.com/{updates.REPO}/releases/tag/v2.1.1"},
+            )
+        if url.endswith("SHA256SUMS.txt"):
+            return _FakeResponse(body=sums_body)
+        raise AssertionError(f"Unexpected URL {url}")
+
+    monkeypatch.setattr(requests, "get", stale_api_get)
+    msg, info = updates.fetch_latest_release(current="2.1.0")
+    assert msg == "Version v2.1.1 is available"
+    assert info is not None and info.can_auto_update
+    assert info.installer_name == "RyanTranslator-v2.1.1-Setup.exe"
+    assert any(h.get("Cache-Control") == "no-cache" for h in seen_headers)
+
+    # 2) API returns HTTP 403 (rate-limited), while web redirect still resolves v2.1.1.
+    def rate_limited_get(url, **kwargs):
+        if "api.github.com" in url:
+            return _FakeResponse(status_code=403)
+        if url == updates.LATEST:
+            return _FakeResponse(
+                status_code=302,
+                headers={"Location": f"https://github.com/{updates.REPO}/releases/tag/v2.1.1"},
+            )
+        if url.endswith("SHA256SUMS.txt"):
+            return _FakeResponse(body=sums_body)
+        raise AssertionError(f"Unexpected URL {url}")
+
+    monkeypatch.setattr(requests, "get", rate_limited_get)
+    msg2, info2 = updates.fetch_latest_release(current="2.1.0")
+    assert msg2 == "Version v2.1.1 is available"
+    assert info2 is not None and info2.can_auto_update
+
+    # 3) Under 403 rate limit when already up-to-date, redirect confirms up-to-date cleanly.
+    msg3, info3 = updates.fetch_latest_release(current="2.1.1")
+    assert msg3 == "You’re up to date" and info3 is None
 
 
 def test_download_update_verifies_sha256_rejects_mismatch_and_caches(monkeypatch, tmp_path):
