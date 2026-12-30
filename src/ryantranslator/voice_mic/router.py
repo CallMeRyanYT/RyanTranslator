@@ -269,13 +269,15 @@ def monitor(audio, token, volume=1, *, manager: AudioDeviceManager | None = None
         mgr.register_stream(controller)
         sink.start()
 
+    samples = np.ascontiguousarray(audio, dtype=np.float32)
+    gain = np.float32(volume)
     aborted = False
     try:
-        for offset in range(0, len(audio), 480):
+        for offset in range(0, len(samples), 480):
             if token.is_set():
                 aborted = True
                 return
-            sink.write(audio[offset : offset + 480] * volume)
+            sink.write((samples[offset : offset + 480] * gain).astype(np.float32, copy=False))
     except Exception:
         aborted = True
         raise

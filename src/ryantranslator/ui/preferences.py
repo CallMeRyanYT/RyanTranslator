@@ -227,9 +227,9 @@ class Preferences(QObject):
                     if supports_process_loopback()
                     else "App capture requires Windows build 20348 or newer. Using system audio."
                 )
-                processes = list_processes()
                 snapshot, _ = self.dashboard.audio_manager.refresh(reason=reason)
                 devices = list(snapshot.loopbacks)
+                processes = list_processes()
                 if snapshot.pa_error and not devices:
                     message = "Couldn’t list audio sources. Check the playback device and refresh."
             except Exception:

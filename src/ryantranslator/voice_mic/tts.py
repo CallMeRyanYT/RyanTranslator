@@ -52,14 +52,14 @@ def shape(audio, rate, target=None):
         audio = soxr.resample(audio, rate, 48000)
     if target is not None:
         rms = float(np.sqrt(np.mean(audio**2)))
-        gain = np.clip(target, 0.012, 0.24) / max(rms, 0.0001)
-        audio = audio * min(gain, 0.98 / max(float(np.max(np.abs(audio))), 0.0001))
-    result = np.clip(audio, -1, 1)
+        gain = float(np.clip(target, 0.012, 0.24)) / max(rms, 0.0001)
+        audio = audio * np.float32(min(gain, 0.98 / max(float(np.max(np.abs(audio))), 0.0001)))
+    result = np.clip(audio, np.float32(-1), np.float32(1)).astype(np.float32, copy=False)
     fade = np.linspace(0, 1, min(len(result) // 2, 480), dtype=np.float32)
     if len(fade):
         result[: len(fade)] *= fade
         result[-len(fade) :] *= fade[::-1]
-    return result
+    return np.ascontiguousarray(result, dtype=np.float32)
 
 
 class Voices:

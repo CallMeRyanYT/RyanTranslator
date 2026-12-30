@@ -614,7 +614,10 @@ def test_subtitle_loopback_disconnect_and_auto_reconnect_across_index_shift(monk
 
 
 def test_ui_refresh_buttons_and_hotplug_update_both_tabs(monkeypatch, tmp_path):
+    from ryantranslator import audio
+
     monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(audio, "list_processes", lambda: [(100, "Discord.exe")])
     app = QApplication.instance() or QApplication([])
 
     fake_sd = _FakeSoundDevice(

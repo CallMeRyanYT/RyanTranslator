@@ -66,6 +66,7 @@ def test_missing_cable_never_uses_default_speakers():
 def test_voice_fades_gain_resample_and_reference_limits(tmp_path):
     x = np.sin(np.arange(24000, dtype=np.float32) * 0.05)
     y = tts.shape(x, 24000, 0.07)
+    assert y.dtype == np.float32
     assert len(y) == 48000 and y[0] == y[-1] == 0 and np.max(np.abs(y)) < 1
     assert np.sqrt(np.mean(y[500:-500] ** 2)) == pytest.approx(0.07, abs=0.002)
     path = tmp_path / "my profile" / "sample.wav"
@@ -144,3 +145,52 @@ def test_hold_and_cancel_using_simulated_keyboard_and_stream(monkeypatch, comman
         v.disable()
         v.thread.join(2)
     assert not v.thread.is_alive()
+
+
+def test_monitor_always_writes_float32_to_output_stream():
+    from ryantranslator.audio import AudioDeviceManager
+
+    written = []
+
+    class _FakeOut:
+        def start(self):
+            pass
+
+        def write(self, chunk):
+            assert chunk.dtype == np.float32
+            written.append(chunk)
+
+        def stop(self):
+            pass
+
+        def abort(self):
+            pass
+
+        def close(self):
+            pass
+
+    class _FakeSD:
+        def query_hostapis(self):
+            return [{"name": "Windows WASAPI", "devices": [0], "default_input_device": -1, "default_output_device": 0}]
+
+        def query_devices(self):
+            return [{"name": "Headphones", "max_input_channels": 0, "max_output_channels": 2}]
+
+        def WasapiSettings(self, auto_convert=True):
+            return None
+
+        def OutputStream(self, **kwargs):
+            assert kwargs["dtype"] == "float32"
+            return _FakeOut()
+
+    class _FakePA:
+        def PyAudio(self):
+            return type("P", (), {"get_loopback_device_info_generator": lambda s: iter([]), "terminate": lambda s: None})()
+
+    mgr = AudioDeviceManager(reinit_delay=0.0, sd_module=_FakeSD(), pa_module=_FakePA())
+    try:
+        # Even float64 input with Python float volume must be written strictly as float32.
+        router.monitor(np.ones(960, dtype=np.float64), Event(), volume=0.5, manager=mgr)
+        assert len(written) == 2 and all(chunk.dtype == np.float32 for chunk in written)
+    finally:
+        mgr.close()
