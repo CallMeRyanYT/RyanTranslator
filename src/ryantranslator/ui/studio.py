@@ -251,8 +251,24 @@ class Studio(QObject):
 
     def toggle(self):
         if self.service.enabled or self.starting:
+            self.cfg.mic_enabled = False
+            self.dashboard.save_timer.start()
             self.service.disable()
         elif self.busy is None:
+            self.cfg.mic_enabled = True
+            self.dashboard.save_timer.start()
+            self.starting = True
+            self._sync()
+            self.service.start(self.cfg)
+
+    def auto_start_if_enabled(self):
+        if (
+            self.cfg.mic_enabled
+            and not self.service.enabled
+            and not self.starting
+            and self.busy is None
+            and not self.dashboard.closing
+        ):
             self.starting = True
             self._sync()
             self.service.start(self.cfg)

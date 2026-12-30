@@ -56,6 +56,7 @@ class Config:
     cable_device: DeviceSpec = field(
         default_factory=lambda: DeviceSpec("", DEFAULT_HOST_API, "output")
     )
+    mic_enabled: bool = False
     sidetone: int = 0
     normalize_voice: bool = True
     mute_processing: bool = True

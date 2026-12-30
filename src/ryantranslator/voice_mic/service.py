@@ -182,6 +182,7 @@ class VoiceService(QObject):
                         continue
                     if not self.was_live:
                         self.status.emit(str(exc) or type(exc).__name__)
+                        logging.warning("Voice mic failed to start: %s", exc)
                         break
                     # Device dropped while live: mute CABLE Input cleanly and wait for hot-plug.
                     gate.mute_disconnect()
@@ -241,6 +242,13 @@ class VoiceService(QObject):
                         self.enabled = True
                         self.was_live = True
                         self.live.emit(True)
+
+                    logging.info(
+                        "Voice mic passthrough live: %s -> %s (%d Hz)",
+                        resolved_mic or preferred_mic or "default",
+                        resolved_cable or preferred_cable or "CABLE Input",
+                        router.RATE,
+                    )
 
                     if reconnected:
                         label = friendly_device_label(

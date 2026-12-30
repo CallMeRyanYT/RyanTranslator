@@ -686,6 +686,18 @@ def test_ui_refresh_buttons_and_hotplug_update_both_tabs(monkeypatch, tmp_path):
             qt=True,
         )
         assert "sd._terminate" in fake_sd.events and "sd._initialize" in fake_sd.events
+
+        # Startup refresh auto-starts Virtual Mic when mic_enabled is persisted True.
+        window.cfg.mic_device = DeviceSpec("Microphone (Razer Seiren Mini)", "Windows WASAPI", "input")
+        window.cfg.cable_device = DeviceSpec("CABLE Input (VB-Audio Virtual Cable)", "Windows WASAPI", "output")
+        window.cfg.mic_enabled = True
+        monkeypatch.setattr(service, "key_down", lambda _k: False)
+        monkeypatch.setattr(window.studio.service, "_warm", lambda *_: None)
+        mgr.refresh(reason="startup")
+        _wait_for(lambda: window.studio.service.enabled and len(fake_sd.opened_streams) == 1, qt=True)
+        assert fake_sd.opened_streams[0].device == (3, 1)
+        window.studio.service.disable()
+        window.studio.service.thread.join(timeout=3.0)
     finally:
         window.save_timer.stop()
         window._cleanup_audio_hooks()

@@ -151,6 +151,8 @@ class Dashboard(QMainWindow):
                 )
             ):
                 self.studio.status.setText(message)
+        if reason == "startup":
+            self.studio.auto_start_if_enabled()
 
     def _engine_status(self):
         engine = self.pool.engine
