@@ -2,7 +2,7 @@
 ; Supports zero-UAC per-user install and silent in-place auto-updates.
 
 #ifndef AppVersion
-  #define AppVersion "2.1.0"
+  #define AppVersion "2.1.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist\RyanTranslator"

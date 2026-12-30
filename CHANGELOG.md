@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.1.1 — Smooth Subtitles & Upper-Slot Fixes
+
+- Made subtitles smooth and final-only by default (`overlay.live_drafts = False`) so each utterance appears cleanly once instead of visibly rewriting ~10 times per sentence; added an optional **"Show live draft previews while speaking"** checkbox in the **Overlay** tab.
+- Cleaned up default overlay stack to 2 lines (`max_lines = 2`: active 100% line + 70% previous line, auto-migrated in config `v4`) so older lines don't sit half-invisible.
+- Fixed upper-slot subtitle refinement so late final translations never drop or get swallowed by active fade/expiry timers.
+- Fixed `"(Russian)"` prefix `x`-pinning so captions stay symmetrically centered instead of jumping horizontally when rolling upward.
+
 ## v2.1.0 — Ultra-Low Latency, Strict Russian-Only Gate, Hot-Plug & Auto-Updater
 
 - Cut subtitle latency from ~9.4s to **~0.76s** and Voice PTT latency from ~50s to **~0.76s**:
