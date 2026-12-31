@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.3.3 — Unlimited Count-Up RVC Recorder & Pause-to-Play Preview
+
+- Removed the 7-minute cap and `/ 7:00` bar from the **RVC dataset recorder**—it now counts up freely (`0:00`, `1:23`, …) with a live microphone level meter so you can record for any duration.
+- Added a **Play** preview button right next to **Pause** and **Stop**: press **Pause → Play** mid-recording to listen to your progress in your headphones without losing the take (then press **Resume** to keep recording or **Stop** to save), or press **Play** after **Stop** to review the saved take.
+
 ## v2.3.2 — Allow RVC Dataset Recording While Virtual Mic Is Active
 
 - Fixed **RVC dataset recorder → Start** (and **Auto-Match Pitch**) being locked out whenever Virtual Mic is turned on (including auto-start on launch).

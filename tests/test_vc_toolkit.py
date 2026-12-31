@@ -347,14 +347,73 @@ def test_rvc_dataset_recorder_works_while_virtual_mic_is_live(tmp_path, monkeypa
         assert studio.auto.isEnabled()
 
         muted_during_record = []
+        previewed_audio = []
 
-        def fake_record(mic, progress, stop, *, seconds=5, paused=None, finish=None, manager=None):
+        def fake_record(
+            mic,
+            progress,
+            stop,
+            *,
+            seconds=None,
+            paused=None,
+            finish=None,
+            manager=None,
+            buffer=None,
+            on_level=None,
+        ):
+            assert seconds is None  # No 7-minute cap; counts up freely.
             muted_during_record.append(studio.service.gate.muted)
-            progress("Recording", 10)
-            return tone(220, 0.5)
+            part1 = tone(220, 0.5)
+            if buffer is not None:
+                buffer.append(part1)
+            progress("Recording", 5)
+            # Wait until UI pauses and previews mid-take, then resumes and stops.
+            deadline = time.monotonic() + 3.0
+            while not (finish and finish.is_set()) and not stop.is_set():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            part2 = tone(330, 0.5)
+            if buffer is not None:
+                buffer.append(part2)
+            return buffer.snapshot() if buffer is not None else np.concatenate([part1, part2])
+
+        def fake_monitor(audio, token, volume=1, *, manager=None):
+            previewed_audio.append(len(audio))
 
         monkeypatch.setattr(router, "record", fake_record)
+        monkeypatch.setattr(router, "monitor", fake_monitor)
+
+        assert studio.elapsed.text() == "0:00"
+        assert "/" not in studio.elapsed.text()
+
         studio.record.click()
+        deadline = time.monotonic() + 3.0
+        while studio.record_buffer.sample_count == 0:
+            app.processEvents()
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        app.processEvents()
+
+        # Pause -> Play lets user hear recorded progress mid-take without ending recording!
+        assert not studio.preview_record.isEnabled()
+        studio.pause.click()
+        app.processEvents()
+        assert studio.pause.text() == "Resume"
+        assert studio.preview_record.isEnabled()
+
+        studio.preview_record.click()
+        deadline = time.monotonic() + 3.0
+        while not previewed_audio or studio._previewing:
+            app.processEvents()
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert previewed_audio[0] == 24000  # 0.5s recorded so far
+
+        # Resume -> Stop saves the full combined take, and Play works on the saved WAV too.
+        studio.pause.click()
+        app.processEvents()
+        assert studio.pause.text() == "Pause"
+        studio.stop_record.click()
 
         deadline = time.monotonic() + 3.0
         while studio.busy is not None:
@@ -367,6 +426,16 @@ def test_rvc_dataset_recorder_works_while_virtual_mic_is_live(tmp_path, monkeypa
         assert not studio.service.gate.muted
         assert studio.dataset.is_file()
         assert studio.export.isEnabled()
+        assert studio.preview_record.isEnabled()
+
+        # Play saved take after Stop
+        studio.preview_record.click()
+        deadline = time.monotonic() + 3.0
+        while len(previewed_audio) < 2 or studio._previewing:
+            app.processEvents()
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert previewed_audio[1] == 48000  # full 1.0s combined take
     finally:
         studio.service.enabled = False
         window.overlay.hide()

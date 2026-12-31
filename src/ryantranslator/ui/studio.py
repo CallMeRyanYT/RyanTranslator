@@ -25,7 +25,15 @@ from ryantranslator.voice_mic.tts import read_audio
 
 from .hud import TypeBar
 from .preferences import combo, field, slider
+from .style import icon
 from .widgets import LevelMeter, button, card, label, page, row
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}:{mins:02d}:{secs:02d}" if hrs else f"{mins}:{secs:02d}"
 
 
 class Studio(QObject):
@@ -33,6 +41,8 @@ class Studio(QObject):
     done = Signal(str)
     board_ready = Signal(str)
     record_progress = Signal(str, int)
+    record_level = Signal(float)
+    preview_done = Signal(str)
     pitch_ready = Signal(int)
 
     def __init__(self, stack, dashboard):
@@ -236,19 +246,32 @@ class Studio(QObject):
         recorder = card(layout)
         self.dataset = data_dir() / "voice_profiles" / "dataset.wav"
         self.paused, self.finish = Event(), Event()
+        self.record_buffer = router.RecordBuffer()
+        self.record_ticks = 0
+        self._previewing = False
+        self._preview_stop: Event | None = None
         self.record = button("Start", lambda: self._work("record"), "mic", "primary")
         self.pause = button("Pause", self._pause)
-        self.stop_record = button("Stop", self.finish.set)
+        self.preview_record = button("Play", self._preview_record, "play")
+        self.stop_record = button("Stop", self._stop_record)
         recorder.addLayout(
-            row(label("RVC dataset recorder", "title"), None, self.record, self.pause, self.stop_record)
+            row(
+                label("RVC dataset recorder", "title"),
+                None,
+                self.record,
+                self.pause,
+                self.preview_record,
+                self.stop_record,
+            )
         )
-        self.clock = QProgressBar()
-        self.clock.setRange(0, 4200)
-        self.elapsed = label("0:00 / 7:00", "value")
-        self.clock.setTextVisible(False)
-        recorder.addLayout(row(self.clock, self.elapsed))
+        self.record_meter = LevelMeter()
+        self.record_meter.setAccessibleName("Recorder microphone level")
+        self.elapsed = label("0:00", "value")
+        self.elapsed.setMinimumWidth(52)
+        self.elapsed.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        recorder.addLayout(row(self.record_meter, self.elapsed))
         self.record_note = label(
-            "48 kHz mono  •  Stop saves locally and replaces the previous take. Export to keep a copy.",
+            "48 kHz mono  •  Record as long as you want. Press Pause → Play anytime to hear your progress; Stop saves locally.",
             "sub",
             True,
         )
@@ -270,6 +293,8 @@ class Studio(QObject):
         )
         self.recording = False
         self.record_progress.connect(self._record_progress)
+        self.record_level.connect(self.record_meter.set_level)
+        self.preview_done.connect(self._preview_done)
         self.pitch_ready.connect(self.pitch.setValue)
         self.service.percent.connect(self._progress)
         self.service.timing.connect(self._finished_timing)
@@ -451,10 +476,17 @@ class Studio(QObject):
         self.auto.setEnabled(free)
         self.local.setEnabled(free)
         self.send.setEnabled(free)
-        self.record.setEnabled(free)
-        self.export.setEnabled(free and self.dataset.exists())
+        self.record.setEnabled(free and not self._previewing)
+        self.export.setEnabled(free and not self._previewing and self.dataset.exists())
         self.pause.setEnabled(self.recording)
         self.stop_record.setEnabled(self.recording)
+        can_play_paused = (
+            self.recording and self.paused.is_set() and self.record_buffer.sample_count > 0
+        )
+        can_play_saved = not self.recording and free and self.dataset.exists()
+        self.preview_record.setEnabled(self._previewing or can_play_paused or can_play_saved)
+        self.preview_record.setText("Stop preview" if self._previewing else "Play")
+        self.preview_record.setIcon(icon("stop" if self._previewing else "play"))
 
     def _profile_status(self):
         exists = (self.voices.folder / "ryan.pth").is_file()
@@ -672,19 +704,105 @@ class Studio(QObject):
         else:
             self.unload()
 
+    def _stop_preview(self):
+        if self._preview_stop is not None:
+            self._preview_stop.set()
+            self._preview_stop = None
+        if self._previewing:
+            self._previewing = False
+            self._sync()
+
+    def _preview_record(self):
+        if self._previewing:
+            self._stop_preview()
+            if self.recording and self.paused.is_set():
+                dur = _format_duration(self.record_buffer.sample_count / router.RATE)
+                self.record_note.setText(
+                    f"Paused at {dur} • Press Play to hear progress, Resume to continue, or Stop to save"
+                )
+            else:
+                self.record_note.setText("Preview stopped.")
+            return
+
+        if self.recording and self.paused.is_set():
+            audio = self.record_buffer.snapshot()
+            if not len(audio):
+                self.record_note.setText("Nothing recorded yet.")
+                return
+            dur = _format_duration(len(audio) / router.RATE)
+            self.record_note.setText(f"Playing progress ({dur}) in headphones…")
+            load_from_disk = False
+        elif not self.recording and self.busy is None and self.dataset.exists():
+            audio = None
+            self.record_note.setText("Playing saved take in headphones…")
+            load_from_disk = True
+        else:
+            return
+
+        self._previewing = True
+        stop_ev = self._preview_stop = Event()
+        self._sync()
+
+        def play():
+            err = ""
+            try:
+                samples = read_audio(self.dataset) if load_from_disk else audio
+                if samples is None or not len(samples):
+                    err = "Nothing recorded yet."
+                else:
+                    router.monitor(samples, stop_ev, manager=self.service.manager)
+            except Exception as exc:
+                err = str(exc) or type(exc).__name__
+            self.preview_done.emit("" if stop_ev.is_set() else err)
+
+        background(play)
+
+    def _preview_done(self, error):
+        self._previewing = False
+        self._preview_stop = None
+        if error:
+            self.record_note.setText(f"Preview unavailable: {error}")
+        elif self.recording and self.paused.is_set():
+            dur = _format_duration(self.record_buffer.sample_count / router.RATE)
+            self.record_note.setText(
+                f"Paused at {dur} • Press Play to hear progress, Resume to continue, or Stop to save"
+            )
+        elif not self.recording and self.dataset.exists():
+            self.record_note.setText(
+                "48 kHz mono  •  Record as long as you want. Press Pause → Play anytime to hear your progress; Stop saves locally."
+            )
+        self._sync()
+
     def _pause(self):
         if self.paused.is_set():
+            self._stop_preview()
             self.paused.clear()
             self.pause.setText("Pause")
+            self.record_note.setText(
+                "Recording (VC muted) • Stop saves locally"
+                if self.service.enabled
+                else "Recording"
+            )
         else:
             self.paused.set()
+            self.record_meter.reset()
             self.pause.setText("Resume")
-            self.record_note.setText("Paused • Stop saves this take")
+            dur = _format_duration(self.record_buffer.sample_count / router.RATE)
+            self.record_note.setText(
+                f"Paused at {dur} • Press Play to hear progress, Resume to continue, or Stop to save"
+            )
+        self._sync()
+
+    def _stop_record(self):
+        self._stop_preview()
+        self.finish.set()
 
     def _record_progress(self, text, ticks):
-        self.clock.setValue(ticks)
-        self.elapsed.setText(f"{ticks // 600}:{ticks // 10 % 60:02d} / 7:00")
+        self.record_ticks = ticks
+        self.elapsed.setText(_format_duration(ticks / 10.0))
         self.record_note.setText(text)
+        if self.recording and self.paused.is_set():
+            self._sync()
 
     def _export(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -694,6 +812,7 @@ class Studio(QObject):
             self._work("export", path)
 
     def _cancel(self):
+        self._stop_preview()
         if self.busy:
             self.busy.set()
         self.service.direct.set()
@@ -703,6 +822,7 @@ class Studio(QObject):
     def _work(self, action, path=None, index=None):
         if self.busy is not None:
             return
+        self._stop_preview()
         self.busy = stop = Event()
         self.recording = action == "record"
         needs_mic = action == "record" or (action == "pitch" and not self.dataset.exists())
@@ -712,6 +832,9 @@ class Studio(QObject):
         if self.recording:
             self.finish.clear()
             self.paused.clear()
+            self.record_buffer.clear()
+            self.record_ticks = 0
+            self.record_meter.reset()
             self.pause.setText("Pause")
             self._record_progress(
                 "Starting microphone (VC muted during take)…"
@@ -737,13 +860,16 @@ class Studio(QObject):
                         cfg.mic_device,
                         report_record,
                         stop,
-                        seconds=420,
+                        seconds=None,
                         paused=self.paused,
                         finish=self.finish,
                         manager=self.service.manager,
+                        buffer=self.record_buffer,
+                        on_level=self.record_level.emit,
                     )
                     dataset.save(self.dataset, data)
-                    message = f"Saved {len(data) / 48000:.1f} seconds to {self.dataset}"
+                    dur = _format_duration(len(data) / router.RATE)
+                    message = f"Saved {dur} ({len(data) / router.RATE:.1f}s) • Press Play to review or Export WAV"
                 elif action == "export":
                     dataset.save(Path(path), dataset.clean(read_audio(self.dataset)))
                     message = f"Exported to {path}"
@@ -789,6 +915,7 @@ class Studio(QObject):
     def _done(self, message):
         self.busy = None
         self.progress.hide()
+        self.record_meter.reset()
         if self.recording or message.startswith("Exported"):
             self.record_note.setText(message)
         self.recording = False

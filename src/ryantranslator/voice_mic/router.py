@@ -563,15 +563,48 @@ def _play(audio, token, volume, manager, cable):
         mgr.unregister_stream(stream_id)
 
 
+class RecordBuffer:
+    """Thread-safe growing PCM take buffer supporting mid-take preview playback."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._chunks: list[np.ndarray] = []
+        self._samples = 0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._chunks.clear()
+            self._samples = 0
+
+    def append(self, chunk: np.ndarray) -> None:
+        copy = np.ascontiguousarray(chunk, dtype=np.float32).copy()
+        with self._lock:
+            self._chunks.append(copy)
+            self._samples += len(copy)
+
+    @property
+    def sample_count(self) -> int:
+        with self._lock:
+            return self._samples
+
+    def snapshot(self) -> np.ndarray:
+        with self._lock:
+            if not self._chunks:
+                return np.empty(0, dtype=np.float32)
+            return np.concatenate(self._chunks)
+
+
 def record(
     mic_name,
     progress,
     stop,
     *,
-    seconds=5,
+    seconds: int | None = 5,
     paused=None,
     finish=None,
     manager: AudioDeviceManager | None = None,
+    buffer: RecordBuffer | None = None,
+    on_level=None,
 ):
     from ryantranslator.ai.models import check_cancelled
 
@@ -606,30 +639,39 @@ def record(
         mgr.register_stream(controller)
         source.start()
 
+    buf = buffer if buffer is not None else RecordBuffer()
+    buf.clear()
     progress("Recording", 0)
-    audio = np.empty(seconds * RATE, dtype=np.float32)
+    max_ticks = None if seconds is None else int(seconds) * 10
     aborted = False
     try:
         i = 0
-        while i < seconds * 10:
+        while max_ticks is None or i < max_ticks:
             check_cancelled(stop)
             if finish and finish.is_set():
                 break
             chunk = source.read(4800)[0][:, 0]
             if paused and paused.is_set():
+                if on_level is not None:
+                    on_level(0.0)
                 continue
-            audio[i * 4800 : (i + 1) * 4800] = chunk
+            buf.append(chunk)
             i += 1
-            if np.max(np.abs(chunk)) >= 0.99:
+            peak = float(np.max(np.abs(chunk)))
+            if on_level is not None:
+                on_level(min(1.0, peak * 3.5))
+            if peak >= 0.99:
                 progress("Clipping • lower mic gain", i)
             elif i % 10 == 0:
                 progress("Recording", i)
         check_cancelled(stop)
-        return audio[: i * 4800]
+        return buf.snapshot()
     except Exception:
         aborted = True
         raise
     finally:
+        if on_level is not None:
+            on_level(0.0)
         close_stream_safely(source, abort=aborted, timeout=1.0)
         source_ref[0] = None
         done.set()
