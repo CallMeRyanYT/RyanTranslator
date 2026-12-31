@@ -1,44 +1,51 @@
 name: Windows release
 on:
   push:
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: windows-release
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      previous: ${{ steps.version.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check for an unpublished stable version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release.py plan
+
   publish:
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    permissions:
+      contents: write
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           architecture: x64
           cache: pip
           cache-dependency-path: requirements*.txt
-      - name: Verify release version
-        id: version
-        shell: pwsh
-        run: |
-          $env:PYTHONPATH = "src"
-          $tag = python -c "import ryantranslator as r; print('v' + r.__version__)"
-          if ($LASTEXITCODE -ne 0) { throw "Could not read application version" }
-          if ($env:GITHUB_REF_TYPE -eq "tag" -and $tag -ne $env:GITHUB_REF_NAME) {
-            throw "Git tag must match the application version $tag"
-          }
-          if ((git tag --list $tag) -and ((git rev-list -n 1 $tag) -ne (git rev-parse HEAD))) {
-            throw "Tag $tag points to another commit. Select the tag or bump the version."
-          }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
       - name: Ensure Inno Setup 6 is installed
         shell: pwsh
         run: |
@@ -53,23 +60,25 @@ jobs:
       - name: Build, smoke-test and package Windows installer & portable ZIP
         shell: cmd
         run: build_release.bat
-      - name: Publish Windows release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          name: RyanTranslator ${{ steps.version.outputs.tag }} — Live Hot-Plug & Auto-Updater
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          body: |
-            ### Install (Recommended)
-            Download **RyanTranslator-${{ steps.version.outputs.tag }}-Setup.exe** and run it — no admin prompt required. Future updates install automatically in-app with SHA-256 verification.
+      - name: Verify draft uploads and publish as Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/release.py publish
+      - name: Verify previous clients can find the installer
+        env:
+          PYTHONPATH: src
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        shell: python
+        run: |
+          import os, time
+          from ryantranslator.core.updates import fetch_latest_release
 
-            ### Portable ZIP
-            Alternatively, download **RyanTranslator-${{ steps.version.outputs.tag }}-win64.zip**, extract the folder, and run `RyanTranslator.exe`.
-
-            Press **F9** for Russian-to-English subtitles, and configure **Voice Studio** to route your mic through VB-Cable for Discord VC.
-          files: |
-            dist/RyanTranslator-${{ steps.version.outputs.tag }}-Setup.exe
-            dist/RyanTranslator-${{ steps.version.outputs.tag }}-win64.zip
-            dist/SHA256SUMS.txt
+          for attempt in range(12):
+              message, info = fetch_latest_release(os.environ["PREVIOUS"].lstrip("v"))
+              print(message, flush=True)
+              if info and info.tag == os.environ["TAG"] and info.can_auto_update:
+                  break
+              time.sleep(10)
+          else:
+              raise SystemExit("The release is not discoverable by the updater")

@@ -256,3 +256,34 @@ def test_installer_command_and_dashboard_update_banner(monkeypatch, tmp_path):
         window.hide()
         window.deleteLater()
         app.processEvents()
+
+
+def test_manual_check_reports_pending_source_version_without_offering_download(monkeypatch):
+    def get(url, **kw):
+        if "api.github.com" in url:
+            return _FakeResponse(json_data={"tag_name": "v2.1.3"})
+        if url == updates.LATEST:
+            return _FakeResponse(status_code=302, headers={"Location": "/releases/tag/v2.1.3"})
+        assert url.startswith("https://raw.githubusercontent.com/")
+        return _FakeResponse(body=b'__version__ = "2.2.0"')
+
+    monkeypatch.setattr(requests, "get", get)
+    status, info = updates.fetch_latest_release("2.1.3", check_pending=True)
+    assert info is None and "v2.2.0" in status and "No public installer" in status
+    assert updates.fetch_latest_release("2.2.0", check_pending=True) == ("You’re up to date", None)
+
+
+def test_release_never_installs_another_versions_binary(monkeypatch):
+    def get(url, **kw):
+        if "api.github.com" in url:
+            base = f"https://github.com/{updates.REPO}/releases/download/v2.2.0"
+            names = ["RyanTranslator-v2.1.3-Setup.exe", "SHA256SUMS.txt"]
+            assets = [dict(name=n, browser_download_url=f"{base}/{n}") for n in names]
+            return _FakeResponse(json_data={"tag_name": "v2.2.0", "assets": assets})
+        if url == updates.LATEST:
+            return _FakeResponse(status_code=302, headers={"Location": "/releases/tag/v2.2.0"})
+        return _FakeResponse(body=b"0" * 64 + b"  RyanTranslator-v2.1.3-Setup.exe")
+
+    monkeypatch.setattr(requests, "get", get)
+    _, info = updates.fetch_latest_release("2.1.3")
+    assert info and not info.can_auto_update

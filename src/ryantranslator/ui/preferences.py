@@ -509,7 +509,7 @@ class Preferences(QObject):
         self.install_button.hide()
         self.cancel_update_button = button("Cancel", self.cancel_update)
         self.cancel_update_button.hide()
-        self.check_button = button("Check for updates", self.check, "reload")
+        self.check_button = button("Check for updates", lambda: self.check(manual=True), "reload")
         self.open_button = button("Open latest release", self._open_release, "export")
         self.open_button.hide()
         updates.addWidget(self.update_bar)
@@ -537,13 +537,13 @@ class Preferences(QObject):
         url = self.available_release.html_url if self.available_release else LATEST
         QDesktopServices.openUrl(QUrl(url))
 
-    def check(self, _checked: bool = False):
+    def check(self, *, manual: bool = False):
         if self._updating or not self.check_button.isEnabled():
             return
         self.check_button.setEnabled(False)
         self.update_status.setText("Checking GitHub…")
         Thread(
-            target=lambda: self.update_ready.emit(*fetch_latest_release()),
+            target=lambda: self.update_ready.emit(*fetch_latest_release(check_pending=manual)),
             daemon=True,
             name="updates",
         ).start()
@@ -555,7 +555,7 @@ class Preferences(QObject):
     def _update(self, text, release):
         self.available_release = release
         status = (
-            f"{text}  ·  checked {datetime.now():%H:%M:%S}"
+            f"No newer release  ·  checked {datetime.now():%H:%M:%S}"
             if release is None and text == "You’re up to date"
             else text
         )

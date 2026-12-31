@@ -98,6 +98,10 @@ def _request_headers(current: str, *, accept: str | None = None) -> dict[str, st
     return headers
 
 
+def _installer_name(tag: str) -> str:
+    return f"RyanTranslator-v{tag.removeprefix('v')}-Setup.exe"
+
+
 def _parse_installer_from_checksums(text: str) -> str:
     """Return the verified Setup.exe filename listed inside SHA256SUMS.txt, if present."""
     for raw_line in text.splitlines():
@@ -151,7 +155,7 @@ def _fetch_latest_via_web_redirect(current: str) -> tuple[bool, ReleaseInfo | No
             ) as sums_resp:
                 if sums_resp.status_code == 200:
                     parsed = _parse_installer_from_checksums(sums_resp.text)
-                    if parsed:
+                    if parsed == _installer_name(tag):
                         installer_name = parsed
                         installer_url = f"{base}/{parsed}"
                         checksums_url = checksums_candidate
@@ -173,7 +177,26 @@ def _fetch_latest_via_web_redirect(current: str) -> tuple[bool, ReleaseInfo | No
         return False, None
 
 
-def fetch_latest_release(current: str = __version__) -> tuple[str, ReleaseInfo | None]:
+def _pending_version(current: str) -> str | None:
+    """A source version is informational only. Never execute source or download a build from main."""
+    try:
+        with requests.get(
+            f"https://raw.githubusercontent.com/{REPO}/main/src/ryantranslator/__init__.py",
+            headers=_request_headers(current),
+            timeout=(2, 4),
+        ) as response:
+            response.raise_for_status()
+            match = re.search(r"""^__version__\s*=\s*["'](\d+\.\d+\.\d+)["']\s*$""", response.text, re.M)
+            if match and is_newer(match[1], current):
+                return "v" + match[1]
+    except requests.RequestException:
+        pass
+    return None
+
+
+def fetch_latest_release(
+    current: str = __version__, *, check_pending: bool = False
+) -> tuple[str, ReleaseInfo | None]:
     """Query GitHub Releases and return `(status_message, ReleaseInfo | None)`."""
     api_failed = False
     api_not_found = False
@@ -192,6 +215,8 @@ def fetch_latest_release(current: str = __version__) -> tuple[str, ReleaseInfo |
                 if not isinstance(data, dict):
                     raise ValueError("Invalid release response")
                 tag = str(data["tag_name"]).strip()
+                if not _TAG_RE.fullmatch(tag) or data.get("draft") or data.get("prerelease"):
+                    raise ValueError("Invalid stable release")
                 if is_newer(tag, current):
                     raw_html = str(data.get("html_url") or "")
                     html_url = raw_html if _is_trusted_release_url(raw_html) else LATEST
@@ -205,12 +230,12 @@ def fetch_latest_release(current: str = __version__) -> tuple[str, ReleaseInfo |
                                 continue
                             name = str(asset.get("name") or "").strip()
                             url = str(asset.get("browser_download_url") or "").strip()
-                            if not _is_trusted_download_url(url):
+                            if url != f"{_TRUSTED_DOWNLOAD_PREFIX}{tag}/{name}":
                                 continue
-                            if _INSTALLER_RE.fullmatch(name):
+                            if name == _installer_name(tag):
                                 installer_name = name
                                 installer_url = url
-                            elif name.casefold() == "sha256sums.txt":
+                            elif name == "SHA256SUMS.txt":
                                 checksums_url = url
 
                     api_info = ReleaseInfo(
@@ -236,10 +261,13 @@ def fetch_latest_release(current: str = __version__) -> tuple[str, ReleaseInfo |
         return f"Version {web_info.tag} is available", web_info
     if api_info is not None:
         return f"Version {api_info.tag} is available", api_info
-    if api_not_found:
-        return "No public release yet", None
+
     if api_failed and not web_ok:
         return "Can’t reach GitHub. Check your connection and retry.", None
+    if check_pending and (pending := _pending_version(current)):
+        return f"{pending} is in the source code. No public installer yet.", None
+    if api_not_found and not web_ok:
+        return "No public release yet", None
     return "You’re up to date", None
 
 

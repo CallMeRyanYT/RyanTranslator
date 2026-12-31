@@ -2,6 +2,7 @@
 
 ## v2.2.0 — Voice Studio and Discord shortcuts
 
+- New versions on main now trigger a Windows release. Manual update checks flag newer versions that are still awaiting an installer.
 - Choose two online or five offline Russian presets and three delivery styles. Older settings migrate automatically.
 - Import a trained RVC profile with optional index. Preload and tune local conversion, match pitch, record a dataset and export a cleaned WAV.
 - Added F8 typed replies, six cached Alt+number reactions, editable friend pronunciations, outgoing phonetics, Ctrl+Shift+C copy and Ctrl+Shift+R replay.
