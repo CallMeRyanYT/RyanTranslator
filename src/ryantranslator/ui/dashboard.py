@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -270,20 +271,25 @@ class Dashboard(QMainWindow):
         mark.setPixmap(QApplication.windowIcon().pixmap(42, 42))
         self.action = button("Subtitles  OFF", self.toggle_live, "overlay", "switch")
         self.mic_button = button("Mic EN → RU  OFF", self.toggle_mic, "mic", "switch")
+        self.all_russian = QCheckBox()
+        self.all_russian.setChecked(self.cfg.all_russian)
+        self.all_russian.toggled.connect(self._language)
         self.action.setCheckable(True)
         self.mic_button.setCheckable(True)
         self.action.setMinimumWidth(150)
         self.mic_button.setMinimumWidth(172)
         self.device = label("Model idle", "chip")
         self.latency = label("STT   —   |   TR   —", "sub")
-        self.latency.setToolTip("Speech recognition and translation time for the latest caption")
+        self.latency.setToolTip(
+            "Total runs from the latest audio packet to the result. VRAM is reserved by PyTorch for speech."
+        )
         layout.addLayout(
             row(
                 mark,
                 label("RyanTranslator", "brand"),
                 label(f"v{__version__}", "version"),
                 None,
-                self.device,
+                self.all_russian,
                 self.action,
                 self.mic_button,
             )
@@ -334,7 +340,7 @@ class Dashboard(QMainWindow):
                 self.state,
                 self.source,
                 self.use_default_button,
-                self.latency,
+                self.device,
                 self.lock_button,
                 button("Test subtitle", self.preview, "overlay"),
             )
@@ -345,6 +351,8 @@ class Dashboard(QMainWindow):
         controls.addWidget(self.progress)
         self.meter = LevelMeter()
         controls.addLayout(row(label("OUTPUT LEVEL", "kicker"), self.meter))
+        self.latency.setWordWrap(True)
+        controls.addWidget(self.latency)
         log = card(layout, 1)
         self.count = label("0", "chip")
         self.clear_button = button("Clear log", self._clear, "trash", "quiet")
@@ -442,7 +450,7 @@ class Dashboard(QMainWindow):
             "endpoint": "Custom endpoint",
         }[cfg.translator]
         self.note.setText(
-            f"{cfg.preset}   /   {'Russian Only' if cfg.source == 'ru' else 'Auto'} → English   /   {mode}"
+            f"{cfg.preset}   /   {'Russian only' if not cfg.all_russian else self.all_russian.text()} → English   /   {mode}"
         )
         source = (
             (cfg.process_name if cfg.mode == "process" else "")
@@ -465,6 +473,13 @@ class Dashboard(QMainWindow):
         self.cfg.output_device = DeviceSpec("", DEFAULT_HOST_API, "loopback")
         self.prefs.device_box.setCurrentIndex(0)
         self.apply_output_device()
+
+    def _language(self, enabled):
+        self.cfg.all_russian = enabled
+        if self.session:
+            self.session.config.all_russian = enabled
+        self._settings_note()
+        self.save_timer.start()
 
     def _settings(self):
         self.save_timer.start()
@@ -614,6 +629,7 @@ class Dashboard(QMainWindow):
         job.progress.connect(self._progress)
         job.status.connect(self._listening)
         job.device.connect(self.device.setText)
+        job.telemetry.connect(self.latency.setText)
         job.caption.connect(self._caption)
         job.translating.connect(self._translating)
         job.failed.connect(self._failed)
@@ -678,6 +694,11 @@ class Dashboard(QMainWindow):
         if not job or job.stop.is_set() or generation != job.generation:
             return
         key = (generation, serial)
+        if phase == "polish":
+            english = f"(Russian) {result.english}"
+            self.overlay.refine(key, english, result.original)
+            self.history.refine(key, english)
+            return
         if phase != "final":
             if key < self.latest_id:
                 return
@@ -701,7 +722,7 @@ class Dashboard(QMainWindow):
             else:
                 self.overlay.refine(key, english, result.original)
             self.untranslated.discard(key)
-            self.history.add(english, result.original)
+            self.history.add(english, result.original, key)
             self._count()
             self.note.setText(
                 f"{job.config.preset}   /   {result.language.upper()} → EN   /   {result.backend}"
@@ -710,9 +731,6 @@ class Dashboard(QMainWindow):
             self.overlay.push(english, result.original, phase == "pending", key)
             if phase == "pending":
                 self.untranslated.add(key)
-        if key == self.latest_id:
-            total = result.total_ms or (result.stt_ms + result.tr_ms)
-            self.latency.setText(f"STT: {result.stt_ms}ms | TR: {result.tr_ms}ms | Total: {total}ms")
 
     @Slot(str)
     def _failed(self, message):

@@ -1,5 +1,6 @@
 """Bounded, mono 16 kHz transport from WASAPI to Silero."""
 
+import time
 from math import log10
 from threading import Condition
 
@@ -17,6 +18,8 @@ class AudioRing:
         self._samples = np.empty(max(FRAME, round(seconds * RATE)), dtype=np.float32)
         self._ready = Condition()
         self._revision = 0
+        self._written = 0.0
+        self.captured = 0.0
         self._end = self._count = 0
 
     def write(self, chunk: np.ndarray) -> None:
@@ -27,6 +30,7 @@ class AudioRing:
             self._samples[self._end : self._end + first] = chunk[:first]
             self._samples[: len(chunk) - first] = chunk[first:]
             self._end = (self._end + len(chunk)) % capacity
+            self._written = time.perf_counter()
             self._count = min(capacity, self._count + len(chunk))
             if self._count >= FRAME:
                 self._ready.notify()
@@ -39,6 +43,7 @@ class AudioRing:
                 return None
             start = (self._end - self._count) % self._samples.size
             self._count -= FRAME
+            self.captured = self._written - self._count / RATE
             frame = self._samples[start : start + FRAME]
             if len(frame) == FRAME:
                 return frame.copy()

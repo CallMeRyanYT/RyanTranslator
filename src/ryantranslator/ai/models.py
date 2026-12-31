@@ -1,4 +1,4 @@
-"""Pinned, resumable model downloads. Never execute remote repository code."""
+"""Pinned, resumable model downloads. Verify weights and GigaAM implementation before loading."""
 
 import hashlib
 import http.client

@@ -27,6 +27,9 @@ def configure_logging():
         format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s",
     )
 
+    if os.getenv("RYANTRANSLATOR_DEBUG"):
+        logging.getLogger("ryantranslator.core.pipeline").setLevel(logging.DEBUG)
+
     def report(kind, value, tb):
         logging.error("Unhandled exception", exc_info=(kind, value, tb))
 
@@ -55,6 +58,10 @@ def self_test(window, wav: Path | None):
 
         os.environ.pop("LLAMA_CPP_LIB_PATH", None)
         os.environ.pop("MTMD_CPP_LIB", None)
+        from ryantranslator.ai import gigaam_stt
+
+        if not Path(gigaam_stt.__file__).with_name("gigaam_worker.py").is_file():
+            raise RuntimeError("Missing GigaAM runtime worker")
         if not llama_cpp.Llama or not all(
             Path(tts.__file__).with_name(name).is_file() for name in ("worker.py", "rvc_engine.py")
         ):
@@ -115,7 +122,9 @@ def self_test(window, wav: Path | None):
                 result = model.recognize(audio, True, stop)
                 if not result or not result.original:
                     raise RuntimeError("No usable caption detected in test WAV")
-                if cfg.translator == "local" and not result.backend.startswith("Qwen3"):
+                if cfg.translator == "local" and not result.backend.startswith(
+                    ("Qwen2.5", "Qwen3", "Phrase cache")
+                ):
                     raise RuntimeError("Local LLM test fell back to another provider")
                 logging.info(
                     "Speech test passed on %s in %d ms (STT %d, TR %d)",

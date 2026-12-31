@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.3.0 — Streaming subtitles and shared mic recognition
+
+- GigaAM-v4 RNN-T is the default speech engine. Audio & AI also offers GigaAM-v4 CTC, Multilingual-v2, three streaming contexts and three Whisper fallbacks. First use downloads the verified model and PyTorch runtime.
+- Live drafts now appear while people speak. Russian-only mode filters English before translation. Enable Show English for mixed captions.
+- Push-to-Translate shares GigaAM with subtitles and transcribes the mic buffer in memory. Changing engines unloads the previous one first.
+- Whisper now confirms matching words on rolling windows. Both engines use speech conditioning, optional noise reduction and a separate translation worker.
+- Added a phrase cache, pooled HTTP/2 translation, optional local Qwen refinement and live latency diagnostics.
+
 ## v2.2.0 — Voice Studio and Discord shortcuts
 
 - New versions on main now trigger a Windows release. Manual update checks flag newer versions that are still awaiting an installer.

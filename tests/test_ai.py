@@ -33,7 +33,7 @@ def test_filters_junk(text):
 def test_filter_thresholds_preserve_short_callouts():
     assert not is_junk("Да!", 0.60, 2.2)
     assert not is_junk("Go, go!")
-    assert is_junk("Нет", 0.601)
+    assert is_junk("Нет", 0.651)
     assert is_junk("Left", compression_ratio=2.21)
 
 
@@ -128,25 +128,24 @@ def test_accuracy_presets_preserve_original_and_language_detection(monkeypatch, 
     assert result.original == "Прикрой меня!"
     assert result.english == "Cover me!"
     options = calls[0][1]
-    assert options["task"] == "transcribe" and options["language"] is None
-    assert options["beam_size"] == options["best_of"] == 1
+    assert options["task"] == "transcribe" and options["language"] == "ru"
+    assert options["beam_size"] == options["best_of"] == 3
     assert options["temperature"] == 0.0 and options["condition_on_previous_text"] is False
-    assert options["without_timestamps"] is True and "пиздец" in options["hotwords"]
+    assert not options["without_timestamps"] and options["word_timestamps"]
+    assert len(options["hotwords"].split(", ")) == 20
     engine.recognize([], False, Event())
-    assert result.original in calls[-1][1]["initial_prompt"]
-    engine.speech.last_speech -= 9
-    engine.recognize([], False, Event())
+    assert calls[-1][1]["initial_prompt"] == stt.PRIMER
     assert result.original not in calls[-1][1]["initial_prompt"]
     engine.speech.decode([], Event(), mic=True)
     assert calls[-1][1]["language"] == "en" and not calls[-1][1]["hotwords"]
 
 
-@pytest.mark.parametrize("mode", ["ru", "auto"])
+@pytest.mark.parametrize("mode", [True, False])
 def test_skip_english_after_auto_detect(monkeypatch, tmp_path, mode):
     engine, calls = _mock_engine(monkeypatch, tmp_path, "large-v3-russian", language="en")
-    engine.config.source = mode
-    assert engine.recognize([], True, Event()) is None
-    assert calls[0][1]["language"] is None
+    engine.config.all_russian = mode
+    assert (engine.recognize([], True, Event()) is not None) == mode
+    assert calls[0][1]["language"] == "ru"
 
 
 def test_retry_same_audio_on_cpu_if_gpu_fails_during_decode(monkeypatch, tmp_path):

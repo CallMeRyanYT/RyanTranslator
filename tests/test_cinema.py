@@ -146,13 +146,16 @@ def test_smooth_final_only_mode_skips_flickering_interims_and_pending(monkeypatc
 
         def __init__(self):
             self.config = Config()
-            self.speech = SimpleNamespace(reset=lambda: None)
+            self.speech = SimpleNamespace(warm=lambda stop: None)
             self.translator = SimpleNamespace(
                 context=SimpleNamespace(clear=lambda: None), remember=lambda *_: None
             )
 
-        def decode(self, samples, final, stop):
-            return ("Прикрой меня!", "ru", 120)
+        def decode_window(self, samples, stop, stream_id, clock, all_russian):
+            from ryantranslator.ai.stream_stt import Word
+            from ryantranslator.ai.stt import DecodeMetrics
+
+            return (Word("Привет!", 0, 0.3),), DecodeMetrics(stt_ms=21)
 
         def translate(self, utterance, final, stop):
             return ai.Result("Cover me!" if final else "Draft!", utterance[0], "ru", 120, 90, False)
@@ -174,9 +177,9 @@ def test_smooth_final_only_mode_skips_flickering_interims_and_pending(monkeypatc
         def feed(self, frame):
             self.n += 1
             if self.n <= 3:
-                return [audio.Utterance(1, frame, False)]
+                return [audio.Utterance(1, frame, False, end=0.8)]
             if self.n == 4:
-                return [audio.Utterance(1, frame, True)]
+                return [audio.Utterance(1, frame, True, end=0.9)]
             return []
 
     def fake_capture(device, process, stop, receive, status, **kwargs):
@@ -190,10 +193,13 @@ def test_smooth_final_only_mode_skips_flickering_interims_and_pending(monkeypatc
     monkeypatch.setattr(audio, "Segmenter", _FakeSegmenter)
     monkeypatch.setattr(audio, "capture", fake_capture)
 
-    cfg = Config()
+    cfg = Config(preset="large-v3-turbo")
+    cfg.overlay.live_drafts = False
     assert cfg.overlay.live_drafts is False and cfg.overlay.max_lines == 2
     session = Session(cfg, prepare_only=False, pool=_FakePool())
-    session.caption.connect(lambda gen, sid, res, phase: emitted.append((sid, phase, res.english if res else None)))
+    session.caption.connect(
+        lambda gen, sid, res, phase: emitted.append((sid, phase, res.english if res else None))
+    )
     session.thread.start()
     try:
         deadline = time.monotonic() + 3.0

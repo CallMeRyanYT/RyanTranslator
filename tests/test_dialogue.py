@@ -42,7 +42,7 @@ def test_mixed_speech_and_hallucinations():
     assert not russian_speech("Hey man! Whats up?")
     assert is_junk("Редактор субтитров Игорь")
     assert is_junk("Субтитры сделал Иван")
-    assert is_junk("Всем пока", 0.61)
+    assert is_junk("Всем пока", 0.66)
     assert is_junk("Погнали", compression_ratio=2.21)
     assert is_junk("Раз два три раз два три раз два три!")
 
@@ -67,7 +67,7 @@ def test_low_vram_preserves_headroom_and_uses_all_layers_when_possible():
     assert memory.layers(5500) == 36
     assert memory.layers(2000, 1800) == 0
     assert memory.speech_precision(3200, "large-v3-russian") == "int8_float16"
-    assert memory.speech_precision(5500, "large-v3-russian") == "float16"
+    assert memory.speech_precision(5500, "large-v3-russian") == "int8_float16"
 
 
 def test_nested_voice_files_have_independent_hashes(monkeypatch, tmp_path):

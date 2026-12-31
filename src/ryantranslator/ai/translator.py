@@ -9,7 +9,8 @@ import re
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -18,6 +19,8 @@ import requests
 from . import memory
 from .glossary import Glossary
 from .models import SNAPSHOTS, check_cancelled, prepare_models
+from .stream_stt import Line
+from .stt import DecodeMetrics
 from .translation import OpusTranslator, Translator, _online
 
 OPTIONS = dict(temperature=0.2, top_p=0.85, presence_penalty=1.0, max_tokens=64)
@@ -329,10 +332,99 @@ def web_reverse(text, stop):
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class Job:
+    generation: int
+    line: Line | None
+    language: str
+    metrics: DecodeMetrics
+    captured: float
+    tick: int
+
+
+class TranslationQueue:
+    """Ordered commits plus one replaceable preview. Producers never wait for translation."""
+
+    def __init__(self):
+        self.ready = threading.Condition()
+        self.finals = deque()
+        self.latest = None
+
+    def put(self, job):
+        with self.ready:
+            self.latest = job
+            if job.line.final:
+                self.finals.append(job)
+            self.ready.notify()
+
+    def take(self):
+        with self.ready:
+            if not self.ready.wait_for(lambda: self.finals or self.latest, 0.1):
+                return None
+            job = self.finals.popleft() if self.finals else self.latest
+            if job is self.latest:
+                self.latest = None
+            return job
+
+    def stale(self, job):
+        with self.ready:
+            return not job.line.final and self.latest is not None
+
+    def clear(self):
+        with self.ready:
+            self.finals.clear()
+            self.latest = None
+            self.ready.notify_all()
+
+
+REACTIONS = {
+    "да": "Yes",
+    "нет": "No",
+    "блять": "Fuck",
+    "забей": "Forget it",
+    "жесть": "That's wild",
+    "погнали": "Let's go",
+    "подожди": "Wait",
+    "хз": "No idea",
+    "пон": "Got it",
+    "имба": "Overpowered",
+}
+
+
+class PhraseCache:
+    def __init__(self, glossary):
+        self.glossary = glossary
+        self.entries = OrderedDict()
+        self.sources = None
+        self.refresh()
+
+    def refresh(self):
+        words = getattr(self.glossary, "words", {})
+        names = getattr(getattr(self.glossary, "names", None), "words", None)
+        if self.sources and self.sources[0] is words and self.sources[1] is names:
+            return
+        self.entries.clear()
+        self.sources = (words, names)
+        for word, hint in (REACTIONS | words).items():
+            self.put(("seed", word.casefold()), (hint.split(" / ")[0], True))
+
+    def get(self, key):
+        if key in self.entries:
+            self.entries.move_to_end(key)
+            return self.entries[key]
+
+    def put(self, key, value):
+        self.entries[key] = value
+        self.entries.move_to_end(key)
+        if len(self.entries) > 2000:
+            self.entries.popitem(last=False)
+
+
 class Dialogue:
     def __init__(self, cfg, root, glossary=None):
         self.config = cfg
         self.glossary = glossary or Glossary()
+        self.cache = PhraseCache(self.glossary)
         self.context = deque(maxlen=4)
         self.qwen = LocalModel(root)
         self.opus = OpusTranslator(root / "opus-mt-ru-en")
@@ -349,10 +441,26 @@ class Dialogue:
             if text.strip(" !?.,") in (names.words.values() if reverse else names.words):
                 self.last_engine = "Friend names"
                 return text, True
+        cacheable = not reverse and language == "ru"
+        if cacheable:
+            self.cache.refresh()
+            key = ("final" if final and self.config.translator != "offline" else "preview", text)
+            cached = self.cache.get(("seed", text.casefold().strip(" .!?…,-"))) or self.cache.get(key)
+            if cached:
+                self.last_engine = "Phrase cache"
+                return cached
         result, offline = self._translate(text, language, final, stop, reverse)
-        return (
-            names.replace(result, reverse) if names and (reverse or language == "ru") else result
-        ), offline
+        if names and (reverse or language == "ru"):
+            result = names.replace(result, reverse)
+        if cacheable and result and (not final or not offline or self.config.translator == "offline"):
+            self.cache.put(key, (result, offline))
+        return result, offline
+
+    def polish(self, text, context, stop):
+        if not self.qwen.ready or (len(text.split()) < 6 and not self.glossary.matches(text)):
+            return ""
+        result = clean(self.qwen.complete(messages(text, context, self.glossary), stop))
+        return self.glossary.names.replace(result, False) if result else ""
 
     def _translate(self, text, language, final, stop, reverse):
         check_cancelled(stop)

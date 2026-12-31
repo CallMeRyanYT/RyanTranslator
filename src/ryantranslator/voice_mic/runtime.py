@@ -55,7 +55,7 @@ def verified_download(url, digest, stop, limit=55 * 1024 * 1024):
 def prepare(progress, stop):
     root = data_dir() / "voice-runtime"
     python = root / "Scripts" / "python.exe"
-    ready = root / ".voice-2-ready"
+    ready = root / ".voice-3-ready"
     with _install:
         check_cancelled(stop)
         if ready.exists() and python.is_file():
@@ -91,37 +91,43 @@ def prepare(progress, stop):
         if not python.exists():
             run("venv", "--managed-python", "--python", "3.11", "--allow-existing", root)
         base = ["pip", "install", "--python", python]
-        progress("Installing PyTorch • first setup may take several minutes", 10)
-        try:
-            from ryantranslator.ai.device import _gpu_name
-
-            if _gpu_name() == "GPU":
-                raise OSError
-            run(
-                *base,
-                "torch==2.8.0+cu128",
-                "torchaudio==2.8.0+cu128",
-                "--index",
-                "https://download.pytorch.org/whl/cu128",
-                "--index-strategy",
-                "unsafe-best-match",
-            )
-        except (OSError, RuntimeError, AttributeError):
-            check_cancelled(stop)
-            progress("Installing CPU PyTorch", 15)
-            run(
-                *base,
-                "torch==2.8.0+cpu",
-                "torchaudio==2.8.0+cpu",
-                "--index",
-                "https://download.pytorch.org/whl/cpu",
-                "--index-strategy",
-                "unsafe-best-match",
-            )
+        if not (root / ".voice-2-ready").exists():
+            install_torch(run, base, progress, stop)
         progress("Installing local speech and audio tools", 75)
-        run(*base, *EXTRAS.split())
+        run(
+            *base,
+            *EXTRAS.split(),
+            "accelerate==1.12.0",
+            "sentencepiece==0.2.1",
+            "omegaconf==2.3.0",
+            "hydra-core==1.3.2",
+            "onnx==1.19.1",
+            "onnxruntime==1.23.2",
+            "tqdm==4.67.1",
+        )
         ready.touch()
         return python
+
+
+def install_torch(run, base, progress, stop):
+    from ryantranslator.ai.device import _gpu_name
+
+    progress("Installing PyTorch • first setup may take several minutes", 10)
+    try:
+        cuda = _gpu_name() != "GPU"
+    except (OSError, AttributeError):
+        cuda = False
+    build = "cu128" if cuda else "cpu"
+    check_cancelled(stop)
+    run(
+        *base,
+        f"torch==2.8.0+{build}",
+        f"torchaudio==2.8.0+{build}",
+        "--index",
+        f"https://download.pytorch.org/whl/{build}",
+        "--index-strategy",
+        "unsafe-best-match",
+    )
 
 
 if __name__ == "__main__":

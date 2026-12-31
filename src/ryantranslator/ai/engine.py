@@ -1,12 +1,15 @@
 """Shared, cancel-aware speech and translation service."""
 
+import gc
 import logging
+from copy import deepcopy
 from dataclasses import dataclass
 from threading import Event, RLock, Thread
 from time import perf_counter
 
 from ryantranslator.config import data_dir
 
+from .gigaam_stt import GigaSpeech
 from .glossary import Glossary
 from .models import check_cancelled, prepare_models
 from .stt import Speech, is_english_echo, is_junk
@@ -32,25 +35,35 @@ class Engine:
     def __init__(self, cfg, progress, stop, glossary=None):
         from ryantranslator.core.runtime import prepare_runtime
 
-        self.config = cfg
+        self.config = deepcopy(cfg)
         root = data_dir() / "models"
+        if cfg.preset.startswith("gigaam_"):
+            prepare_models(root, "opus-mt-ru-en", True, progress, stop)
+            self.speech = GigaSpeech(root, cfg, progress, stop)
+        else:
+            self.speech = self._whisper(root, cfg, progress, stop, prepare_runtime)
+        try:
+            check_cancelled(stop)
+            self.translator = Dialogue(self.config, root, glossary)
+            progress(f"Ready on {self.device}", 100)
+        except Exception:
+            self._close_speech()
+            raise
+
+    @staticmethod
+    def _whisper(root, cfg, progress, stop, prepare_runtime):
         prepare_runtime(progress, stop)
         prepare_models(root, cfg.preset, False, progress, stop)
-        filter_english = cfg.preset == "large-v3-russian" and (cfg.source == "ru" or cfg.hide_english)
-        if filter_english:
+        speech = Speech(root / cfg.preset, progress, stop)
+        if cfg.preset == "large-v3-russian" and not cfg.all_russian:
             try:
                 prepare_models(root, "language-check", True, progress, stop)
+                speech.enable_language_check(root / "language-check")
             except InterruptedError:
                 raise
-            except (RuntimeError, OSError):
-                filter_english = False
+            except (OSError, RuntimeError):
                 progress("Using Whisper’s built-in language check", 97)
-        self.speech = Speech(root / cfg.preset, progress, stop)
-        if filter_english and (root / "language-check/model.bin").is_file():
-            self.speech.enable_language_check(root / "language-check")
-        check_cancelled(stop)
-        self.translator = Dialogue(cfg, root, glossary)
-        progress(f"Ready on {self.device}", 100)
+        return speech
 
     @property
     def device(self):
@@ -63,13 +76,16 @@ class Engine:
             audio,
             stop,
             final=final,
-            russian_only=cfg.source == "ru",
-            hide_english=cfg.hide_english,
-            strictness=getattr(cfg, "strictness", "strict"),
+            all_russian=cfg.all_russian,
         )
         if not text:
             return None
         return text, language, round((perf_counter() - start) * 1000)
+
+    def decode_window(self, audio, stop, stream_id, clock, all_russian):
+        with self.speech.lock:
+            self.speech.decode(audio, stop, stream_id=stream_id, clock=clock, all_russian=all_russian)
+            return self.speech.words, self.speech.last_metrics
 
     def translate(self, utterance, final, stop):
         text, language, stt_ms = utterance
@@ -81,14 +97,8 @@ class Engine:
         if not english or is_junk(english):
             return None
         # Layer 3: Reject English echo / already-English text slipping onto the overlay.
-        if (self.config.source == "ru" or self.config.hide_english) and is_english_echo(
-            text, english
-        ):
-            _log.info(
-                "[timing] Subtitle dropped by Layer3 EnglishEcho: original=%r -> %r",
-                text[:60],
-                english[:60],
-            )
+        if language != "en" and is_english_echo(text, english):
+            _log.info("[timing] English echo rejected")
             return None
         if final:
             self.translator.remember(text, english)
@@ -119,9 +129,18 @@ class Engine:
         return self.translate(utterance, final, stop) if utterance else None
 
     def close(self):
-        self.translator.close()
-        self.speech.model = None
-        self.speech.language_check = None
+        try:
+            self.translator.close()
+        finally:
+            self._close_speech()
+
+    def _close_speech(self):
+        if self.config.preset.startswith("gigaam_"):
+            self.speech.close()
+        else:
+            self.speech.model = None
+            self.speech.language_check = None
+        gc.collect()
 
 
 class EnginePool:
@@ -142,8 +161,7 @@ class EnginePool:
             def key(c):
                 return (
                     c.preset,
-                    c.source,
-                    c.hide_english,
+                    c.future_context_ms if c.preset.startswith("gigaam_") else None,
                     c.translator,
                     c.endpoint,
                     c.endpoint_model,
@@ -151,7 +169,13 @@ class EnginePool:
                     c.web_fallback,
                 )
 
-            if self.engine and key(cfg) != key(self.engine.config):
+            dead = (
+                self.engine
+                and self.engine.config.preset.startswith("gigaam_")
+                and hasattr(self.engine.speech, "process")
+                and self.engine.speech.process.poll() is not None
+            )
+            if self.engine and (dead or key(cfg) != key(self.engine.config)):
                 if self.users:
                     raise RuntimeError("Turn off both switches before changing the shared AI settings.")
                 self.engine.close()
@@ -159,7 +183,7 @@ class EnginePool:
             if not self.engine:
                 self.engine = Engine(cfg, progress, stop, self.glossary)
             else:
-                self.engine.config.strictness = getattr(cfg, "strictness", "strict")
+                self.engine.config.all_russian = cfg.all_russian
             if self.closed.is_set():
                 self.engine.close()
                 self.engine = None

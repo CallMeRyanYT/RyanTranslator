@@ -32,7 +32,7 @@ class OverlayConfig:
     fade_seconds: float = 7
     show_original: bool = False
     show_dot: bool = False
-    live_drafts: bool = False
+    live_drafts: bool = True
 
 
 PHRASES = [
@@ -54,7 +54,8 @@ class Config:
     )
     process_id: int | None = None
     process_name: str = ""
-    preset: str = "large-v3-turbo"
+    preset: str = "gigaam_rnnt"
+    future_context_ms: int = 320
     translator: str = "web"
     master_key: str = "F9"
     show_pill: bool = False
@@ -63,7 +64,7 @@ class Config:
     unload_on_pause: bool = False
     web_fallback: bool = False
     auto_check_updates: bool = True
-    settings_version: int = 5
+    settings_version: int = 6
     endpoint: str = "http://127.0.0.1:11434/v1"
     endpoint_model: str = "qwen3:4b"
     ptt_key: str = "Right Alt"
@@ -88,11 +89,11 @@ class Config:
     phrases: list = field(default_factory=lambda: [p.copy() for p in PHRASES])
     tail_ms: int = 150
     noise_gate: int = -65
-    source: str = "ru"
-    strictness: str = "strict"
-    hide_english: bool = True
+    all_russian: bool = False
+    denoise: bool = False
+    smart_polish: bool = True
     threshold: float = 0.5
-    silence_ms: int = 325
+    silence_ms: int = 450
     visible: bool = True
     overlay: OverlayConfig = field(default_factory=OverlayConfig)
 
@@ -147,8 +148,14 @@ class Config:
                     if "settings_version" not in raw and overlay.get("fade_seconds") == 6:
                         overlay.pop("fade_seconds", None)
                     raw["overlay"] = overlay
-            if migrated_from < 5:
-                raw["settings_version"] = 5
+            if migrated_from < 6:
+                raw["settings_version"] = 6
+                if raw.get("preset") == "large-v3-turbo":
+                    raw.pop("preset")
+                if raw.get("silence_ms") == 325:
+                    raw.pop("silence_ms")
+                if isinstance(raw.get("overlay"), dict):
+                    raw["overlay"].pop("live_drafts", None)
             if raw.get("voice") == "silero":
                 raw["voice"] = "aidar"
             if any(
@@ -207,14 +214,19 @@ _DIRECTIONS = {"loopback", "input", "output"}
 
 _CHOICES = {
     "mode": {"system", "process"},
-    "preset": {"large-v3-turbo", "large-v3", "large-v3-russian"},
+    "preset": {
+        "gigaam_rnnt",
+        "gigaam_ctc",
+        "gigaam_multi",
+        "large-v3-turbo",
+        "large-v3",
+        "large-v3-russian",
+    },
     "translator": {"local", "web", "offline", "endpoint"},
     "voice": PRESETS,
     "voice_mode": {"ryan_rvc", "default_voices"},
     "delivery": {"Chill", "Normal", "Hyped"},
     "f0_method": {"rmvpe"},
-    "source": {"ru", "auto"},
-    "strictness": {"strict", "mixed"},
 }
 _LIMITS = {
     "x": (-100000, 100000),
@@ -272,6 +284,9 @@ def _restore(obj, data: dict) -> None:
                     for pair in value
                 )
             ):
+                continue
+        elif key == "future_context_ms":
+            if type(value) is not int or value not in (160, 320, 640):
                 continue
         elif key in _LIMITS:
             low, high = _LIMITS[key]

@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-202028)](LICENSE)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078d4)
 
-**Read Russian voice chat in English and reply in Russian.** RyanTranslator puts animated subtitles over your game. Its independent virtual mic translates your English and speaks with a local voice profile or a stock Russian voice. Speech recognition runs locally. The default Web translator and Edge voice send text online.
+**Read Russian voice chat in English and reply in Russian.** RyanTranslator puts animated subtitles over your game. Its independent virtual mic translates your English and speaks with a local voice profile or a stock Russian voice. **GigaAM-v4 RNN-T** streams speech locally by default. The mic and subtitles share one model. The default Web translator and Edge voice send text online.
 
 [**Download for Windows**](https://github.com/CallMeRyanYT/RyanTranslator/releases/latest) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/CallMeRyanYT/RyanTranslator/issues)
 
@@ -24,7 +24,7 @@
 
 ![Example of the current line and two smaller, older lines](assets/captions.png)
 
-Russian-only mode skips English speech and labels translations **(Russian)**. Spoken phrases get interim previews roughly once per second plus recognition time. The renderer reveals new words in a staggered sequence, cross-fades revisions, and moves older captions up at 78% and 62% scale. A fourth line fades away. Each line expires after seven seconds by default. Words follow incoming recognition updates, so they are not timed to individual syllables.
+Russian-only mode skips English speech and labels translations **(Russian)**. Live drafts update while people speak. Turn off draft previews in Overlay if you prefer stable captions. The renderer reveals new words in a staggered sequence, cross-fades revisions, and moves older captions up at 78% and 62% scale. A fourth line fades away. Each line expires after seven seconds by default. Words follow incoming recognition updates, so they are not timed to individual syllables.
 
 In **Overlay**, adjust the stack depth, outline, size, colors, background, original line, status indicator and expiry. Unlock to drag the frame or resize its sides. Lock it again for click-through. The latest 1,000 finished translations are kept in memory. Select a row and press Ctrl+C or use **Export .txt** to save the bilingual history before quitting.
 
@@ -73,19 +73,27 @@ Turn Virtual Mic off. Choose your microphone and press **Start**. Speak naturall
 
 ## Speech and translation
 
-| Preset | Model download | Use |
+| STT engine | Model download | Use |
 | --- | ---: | --- |
-| Max Russian accent accuracy, default | 3.09 GB + 78 MB language check | Primarily Russian conversation and casual speech |
-| Universal max accuracy | 3.09 GB | Mixed accents and Russian with English words |
-| Ultra-fast Turbo | 1.62 GB | Faster previews and less GPU memory |
+| **GigaAM-v4 RNN-T** (default) | 492 MB | Stateful Russian and English recognition with punctuation |
+| GigaAM-v4 CTC | 478 MB | Faster decoding, including on CPU |
+| GigaAM-Multilingual-v2 | 1.58 GB | A larger model for 21 languages and regional accents |
+| Whisper large-v3-turbo | 1.62 GB | Balanced rolling fallback |
+| Whisper large-v3 | 3.09 GB | Multilingual heavy accents |
+| Whisper large-v3 Russian | 3.09 GB + 78 MB language check | Russian specialist |
 
-All three presets use the same full beam search. The capture path applies an 80 Hz high-pass filter, adaptive leveling, limiting and 352 ms of pre-roll before speech recognition. Silero finalizes after 450 ms of quiet by default, or around seven seconds of continuous speech. Adjust the VAD threshold and pause length in Audio & AI. Lowering the threshold can recover quiet speech and admit more noise. Very short speech, overlapping voices, slang, names and code-switching can still be missed or mistranslated.
+Choose **Audio & AI → STT engine**. Turn off both the mic and subtitles before switching. The next start unloads the previous engine first. The Windows build installs a separate Python runtime with PyTorch on first use. Allow several GB of free space and a few minutes for this step. GigaAM uses FP16 for the encoder on CUDA and FP32 on CPU. The app checks model weights and the Transformers implementation against pinned SHA-256 hashes in `config/model_manifest.json` before loading from `%APPDATA%\RyanTranslator\models\hf_cache`. Mic audio goes straight to the same worker in memory.
 
-- **Local Qwen3** uses the 4B Q4_K_M model (2.5 GB), six previous turns and matched slang hints. OPUS (310 MB) supplies fast Russian previews, including during downloads and heavy backlog. Completed phrases can be revised in place. On supported cards, Whisper uses CUDA float16 or int8_float16. llama.cpp uses Vulkan layers according to free GPU memory, with CPU fallback. The portable app may fetch another 1.28 GB of NVIDIA libraries.
-- **Web** sends completed text to Google via deep-translator. Timeouts fall back to local Russian previews. The optional Google fallback for Qwen or a custom endpoint is off by default.
+- **Streaming context** sets how much future audio GigaAM can use. Start at 320 ms. Try 160 ms for quicker revisions or 640 ms for difficult accents. GigaAM receives new audio about every 160 ms. It finishes a line after 450 ms of quiet by default, a shorter pause after terminal punctuation, or about 6.5 seconds of continuous speech.
+- **Show English** is off by default. GigaAM suppresses Latin-only and predominantly English text before translation and history. Russian with gaming terms such as “пушим mid” still passes. Enabling the switch includes English captions unchanged. Multilingual recognition does not add new offline translation directions.
+- **Whisper** compares word timestamps over successive windows about 384 ms apart when inference keeps up. It confirms matching words, trims with 600 ms overlap and limits input to six seconds. CUDA uses int8_float16 with beam size 3. Mixed calls use combined Russian and CIS language evidence to exclude confident English. **All-Russian VC** skips detection and locks Whisper to Russian.
+- **Audio** uses 352 ms of pre-roll, an 80 Hz high-pass, a 3 kHz presence shelf, compression and a soft limiter. Try **Clean noisy/muffled mics** for steady background noise. Overlapping voices share one audio channel. Quieter speech may be missed, and early draft translations can change as words arrive.
+- **Live Feed** shows the audio tick, recognition, translation and total time since the latest audio packet, plus PyTorch reserved VRAM or Whisper language scores. Total excludes time spent waiting for enough speech and overlay animation. Set `RYANTRANSLATOR_DEBUG=1` to log these measurements.
+- **Turbo Slang** uses a 2,000-entry phrase cache and local OPUS for drafts. Completed phrases can go to Google over a persistent HTTP/2 client, with deep-translator and local OPUS fallbacks. Dictionary edits invalidate cached answers.
+- **Local Qwen2.5 1.5B** runs through llama.cpp with Vulkan GPU layers or CPU fallback. Smart polish shows the local translation immediately and can refine complex lines in place within 400 ms. Disable it for full Qwen translation of each final line. The optional Google fallback is off by default.
 - **OpenAI-compatible endpoint** accepts an HTTPS base URL ending in `/v1`, or HTTP on localhost. Set your model name and optional session key, or use `RYANTRANSLATOR_API_KEY`. The endpoint receives recognized text, recent dialogue and matched dictionary hints. Confirm the endpoint before entering a key.
 - **Offline OPUS** is a smaller Russian-to-English option. Pick another translator for the outgoing mic.
-- **Slang & Names** lets you search and edit 235 built-in phrases or save custom jokes live. Other audio and AI settings apply after switching off and restarting the affected feature. Select **Auto-detect** for additional languages. **Hide English speech** defaults to on.
+- **Slang & Names** lets you edit phrases, jokes and friend names during a call. Language and draft switches apply immediately. Restart the affected feature after other audio or AI changes.
 
 ## Local data
 
@@ -118,4 +126,4 @@ If a download fails, check disk space and access to Hugging Face, NVIDIA, PyPI a
 
 ## Credits
 
-[MIT](LICENSE) © CallMeRyanYT. Powered by faster-whisper, CTranslate2, Silero VAD, PySide6 and [Helsinki-NLP OPUS-MT](https://huggingface.co/Helsinki-NLP/opus-mt-ru-en) via [Sams200's CTranslate2 conversion](https://huggingface.co/Sams200/opus-mt-ru-en). See [third-party notices](THIRD_PARTY.md).
+[MIT](LICENSE) © CallMeRyanYT. Powered by [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4), faster-whisper, CTranslate2, Silero VAD, PySide6 and [Helsinki-NLP OPUS-MT](https://huggingface.co/Helsinki-NLP/opus-mt-ru-en) via [Sams200's CTranslate2 conversion](https://huggingface.co/Sams200/opus-mt-ru-en). See [third-party notices](THIRD_PARTY.md).

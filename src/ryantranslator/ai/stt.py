@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
@@ -14,15 +13,13 @@ from time import perf_counter
 from . import memory
 from .device import detect_device
 from .models import check_cancelled
+from .stream_stt import Word
 
 _log = logging.getLogger(__name__)
-HOTWORDS = (
-    "чел, бро, рофл, кринж, имба, база, жиза, душнила, скуф, альтушка, пикми, "
-    "чиназес, обоюдно, сигма, тильт, забей, жесть, треш, хз, пон, норм, вайб, кайф, "
-    "пушить, лутать, кемпить, тащить, заруинить, слить, агриться, блять, сука, "
-    "пиздец, ебать, нахуй, ахуеть, похуй"
-)
-PRIMER = "Разговор в Дискорде. Слева двое, прикрой! Чекни мид, я на лоу хп. Ща, бро, всё норм."
+
+HOTWORDS = "пушим, мид, лоу, хп, раш, агро, лут, кемпер, флешка, катка, бот, хил, снайпер, спавн, афк, имба, тиммейт, клатч, деф, ульта"
+PRIMER = "Привет, ребят, разговариваем в голосовом чате, обсуждаем игру и шутим."
+CLUSTER = ("ru", "uk", "be", "kk", "bg", "sr", "az", "hy", "ka", "uz", "ky", "tg")
 _FILLER = (
     "thank you for watching",
     "thanks for watching",
@@ -46,6 +43,7 @@ class DecodeMetrics:
     detected_lang: str = ""
     p_ru: float = 0.0
     p_en: float = 0.0
+    cis: float = 0.0
     cyrillic_ratio: float = 0.0
     rejected_reason: str = ""
 
@@ -55,52 +53,25 @@ def script_counts(text: str) -> tuple[int, int]:
     return len(_CYRILLIC_RE.findall(text)), len(_LATIN_RE.findall(text))
 
 
-def check_language_gate(
-    detected_lang: str,
-    lang_prob: float,
-    all_probs=None,
-    *,
-    strictness: str = "strict",
-) -> tuple[bool, float, float, str]:
-    """Layer 1 pre-transcription Russian-Only language gate.
-
-    Strict Russian-Only defaults:
-      Hard-reject if detected_lang == 'en' OR p_en >= 0.25 OR p_ru < 0.65 OR p_ru < p_en * 2.5.
-    """
+def probabilities(lang, prob, all_probs):
     probs = dict(all_probs or ())
-    p_ru = float(probs.get("ru", lang_prob if detected_lang == "ru" else 0.0))
-    p_en = float(probs.get("en", lang_prob if detected_lang == "en" else 0.0))
-
-    if strictness == "mixed":
-        max_en, min_ru, min_ratio = 0.45, 0.45, 1.5
-    else:
-        max_en, min_ru, min_ratio = 0.25, 0.65, 2.5
-
-    if detected_lang == "en":
-        return False, p_ru, p_en, "detected_en"
-    if p_en >= max_en:
-        return False, p_ru, p_en, f"p_en={p_en:.2f}>={max_en:.2f}"
-    if p_ru < min_ru:
-        return False, p_ru, p_en, f"p_ru={p_ru:.2f}<{min_ru:.2f}"
-    if p_ru < p_en * min_ratio:
-        return False, p_ru, p_en, f"p_ru={p_ru:.2f}<{min_ratio:.1f}*p_en({p_en:.2f})"
-    return True, p_ru, p_en, ""
+    probs.setdefault(lang, prob)
+    ru = float(probs.get("ru", 0))
+    cis = sum(float(probs.get(code, 0)) for code in CLUSTER[1:])
+    return ru, cis, float(probs.get("en", 0))
 
 
-def check_cyrillic_ratio(text: str, *, strictness: str = "strict") -> tuple[bool, float, str]:
-    """Layer 2 post-STT Cyrillic script ratio gate.
+def check_language_gate(detected_lang, lang_prob, all_probs=None):
+    ru, cis, en = probabilities(detected_lang, lang_prob, all_probs)
+    rejected = en >= 0.65 or (en >= 0.42 and en > 1.4 * (ru + cis))
+    return not rejected, ru, en, "confident English" if rejected else ""
 
-    Strict default: reject if cyrillic < 2 or cyrillic / (cyrillic + latin) < 0.65.
-    """
+
+def check_cyrillic_ratio(text):
     cyr, lat = script_counts(text)
-    total = cyr + lat
-    if cyr < 2 or total == 0:
-        return False, 0.0, f"cyrillic={cyr}<2"
-    ratio = cyr / total
-    min_ratio = 0.40 if strictness == "mixed" else 0.65
-    if ratio < min_ratio:
-        return False, ratio, f"cyrillic_ratio={ratio:.2f}<{min_ratio:.2f}"
-    return True, ratio, ""
+    ratio = cyr / max(1, cyr + lat)
+    passed = not (ratio < 0.45 and cyr < 2)
+    return passed, ratio, "" if passed else "Latin output"
 
 
 def normalized_levenshtein_similarity(left: str, right: str) -> float:
@@ -145,7 +116,7 @@ def russian_speech(text: str) -> str:
 
 
 def is_junk(text: str, no_speech_prob: float = 0, compression_ratio: float = 0) -> bool:
-    if no_speech_prob > 0.6 or compression_ratio > 2.2:
+    if no_speech_prob > 0.65 or compression_ratio > 2.2:
         return True
     words = re.findall(r"[^\W_]+", text.casefold())
     normalized = " ".join(words)
@@ -210,9 +181,7 @@ class Speech:
     def __init__(self, path, progress, stop):
         self.lock = RLock()
         self.language_check = None
-        self.previous = ""
-        self.last_speech = 0.0
-        self.last_metrics = DecodeMetrics()
+        self.reset()
         self.path = path
         with memory.allocation:
             self.device = detect_device()
@@ -235,23 +204,23 @@ class Speech:
         except (OSError, RuntimeError, ValueError, MemoryError):
             _log.warning("Independent language check unavailable")
 
-    def _english_interjection(self, audio):
-        if self.language_check is not None:
-            try:
-                language, confidence, _ = self.language_check.detect_language(audio)
-                return language == "en" and confidence >= 0.45
-            except (RuntimeError, ValueError, MemoryError, OSError):
-                self.language_check = None
-        return False
-
     def _fallback(self):
         self.model = None
         self.device = "CPU"
         self.model = _load(self.path, "CPU")
+        self.reset()
 
     def reset(self):
-        self.previous = ""
-        self.last_speech = 0.0
+        self._detection = None
+        self.words = ()
+        self.last_metrics = DecodeMetrics()
+
+    def warm(self, stop):
+        import numpy as np
+
+        with self.lock:
+            self.decode(np.zeros(8000, np.float32), stop, all_russian=True)
+            self.reset()
 
     def decode(
         self,
@@ -259,211 +228,120 @@ class Speech:
         stop,
         *,
         final=True,
-        russian_only=True,
-        hide_english=True,
-        strictness="strict",
+        all_russian=False,
         mic=False,
         reference=False,
+        stream_id=None,
+        clock=None,
     ):
         with self.lock, memory.allocation:
             check_cancelled(stop)
-            now = time.monotonic()
-            if now - self.last_speech > 8:
-                self.reset()
-            prime = not (mic or reference) and russian_only
-            base_options = dict(
-                task="transcribe",
-                beam_size=1,
-                best_of=1,
-                temperature=0.0,
-                condition_on_previous_text=False,
-                initial_prompt=(PRIMER + " " + self.previous).strip() if prime else None,
-                hotwords=HOTWORDS if prime else None,
-                vad_filter=False,
-                no_repeat_ngram_size=4,
-                without_timestamps=True,
-                no_speech_threshold=0.6,
-                compression_ratio_threshold=2.2,
-                max_new_tokens=200 if (mic or reference) else 120,
-            )
-
-            def run():
-                lang_gate_ms = 0
-                p_ru = 0.0
-                p_en = 0.0
-                t_start = perf_counter()
-
-                # Layer 1: Pre-transcription language gate (never hardcode language="ru" before detection).
-                detected_lang = "en" if mic else None
-                use_pre_detect = (
-                    not (mic or reference)
-                    and (russian_only or hide_english)
-                    and hasattr(self.model, "detect_language")
-                )
-                if use_pre_detect:
-                    t_gate = perf_counter()
-                    lang, prob, all_probs = self.model.detect_language(audio)
-                    lang_gate_ms = round((perf_counter() - t_gate) * 1000)
-                    probs = dict(all_probs or ())
-                    p_ru = float(probs.get("ru", prob if lang == "ru" else 0.0))
-                    p_en = float(probs.get("en", prob if lang == "en" else 0.0))
-
-                    if russian_only:
-                        passed, p_ru, p_en, reason = check_language_gate(
-                            lang, prob, all_probs, strictness=strictness
-                        )
-                        if not passed:
-                            if hasattr(self.model, "clear_encoded"):
-                                self.model.clear_encoded()
-                            self.last_metrics = DecodeMetrics(
-                                lang_gate_ms=lang_gate_ms,
-                                stt_ms=round((perf_counter() - t_start) * 1000),
-                                detected_lang=lang,
-                                p_ru=p_ru,
-                                p_en=p_en,
-                                rejected_reason=f"layer1:{reason}",
-                            )
-                            _log.info(
-                                "[timing] Subtitle dropped by LangGate (%s): lang=%s p_ru=%.2f p_en=%.2f LangGate=%dms",
-                                reason,
-                                lang,
-                                p_ru,
-                                p_en,
-                                lang_gate_ms,
-                            )
-                            return "", lang
-                        if self._english_interjection(audio):
-                            if hasattr(self.model, "clear_encoded"):
-                                self.model.clear_encoded()
-                            self.last_metrics = DecodeMetrics(
-                                lang_gate_ms=lang_gate_ms,
-                                stt_ms=round((perf_counter() - t_start) * 1000),
-                                detected_lang="en",
-                                p_ru=p_ru,
-                                p_en=max(p_en, 0.5),
-                                rejected_reason="layer1:independent_en_check",
-                            )
-                            return "", "en"
-                        detected_lang = "ru"
-                    else:
-                        if lang == "en" or (p_en >= 0.25 and p_en >= prob):
-                            if hasattr(self.model, "clear_encoded"):
-                                self.model.clear_encoded()
-                            self.last_metrics = DecodeMetrics(
-                                lang_gate_ms=lang_gate_ms,
-                                stt_ms=round((perf_counter() - t_start) * 1000),
-                                detected_lang="en",
-                                p_ru=p_ru,
-                                p_en=p_en,
-                                rejected_reason="layer1:hide_english",
-                            )
-                            return "", "en"
-                        detected_lang = lang
-
-                options = dict(base_options, language=detected_lang)
-                segments, info = self.model.transcribe(audio, **options)
-                lang = info.language
-
-                # Apply Layer 1 on transcribe() info when model stub has no separate detect_language().
-                if not (mic or reference) and not use_pre_detect:
-                    t_gate = perf_counter()
-                    prob = float(getattr(info, "language_probability", 0.0) or 0.0)
-                    all_probs = getattr(info, "all_language_probs", None)
-                    if russian_only:
-                        passed, p_ru, p_en, reason = check_language_gate(
-                            lang, prob, all_probs, strictness=strictness
-                        )
-                        lang_gate_ms = round((perf_counter() - t_gate) * 1000)
-                        if not passed or self._english_interjection(audio):
-                            self.last_metrics = DecodeMetrics(
-                                lang_gate_ms=lang_gate_ms,
-                                stt_ms=round((perf_counter() - t_start) * 1000),
-                                detected_lang=lang,
-                                p_ru=p_ru,
-                                p_en=p_en,
-                                rejected_reason=f"layer1:{reason or 'independent_en_check'}",
-                            )
-                            return "", "en" if not reason else lang
-                    elif hide_english:
-                        probs = dict(all_probs or ())
-                        p_en = float(probs.get("en", prob if lang == "en" else 0.0))
-                        p_ru = float(probs.get("ru", prob if lang == "ru" else 0.0))
-                        if lang == "en" or p_en >= 0.25 or self._english_interjection(audio):
-                            self.last_metrics = DecodeMetrics(
-                                lang_gate_ms=round((perf_counter() - t_gate) * 1000),
-                                stt_ms=round((perf_counter() - t_start) * 1000),
-                                detected_lang="en",
-                                p_ru=p_ru,
-                                p_en=p_en,
-                                rejected_reason="layer1:hide_english",
-                            )
-                            return "", "en"
-
-                parts = []
-                for seg in segments:
-                    check_cancelled(stop)
-                    if not is_junk(seg.text, seg.no_speech_prob, seg.compression_ratio):
-                        parts.append(seg.text.strip())
-                text = " ".join(parts)
-                if prime and (
-                    len(text) > 25
-                    and (text in HOTWORDS or text in PRIMER)
-                    or (len(text) > 20 and text == self.previous)
-                ):
-                    return "", lang
-
-                cyr_ratio = 0.0
-                # Layer 2: Post-STT Cyrillic script ratio gate.
-                if not (mic or reference) and (russian_only or lang == "ru"):
-                    if strictness == "mixed":
-                        text = russian_speech(text)
-                    passed_cyr, cyr_ratio, cyr_reason = check_cyrillic_ratio(text, strictness=strictness)
-                    if not passed_cyr:
-                        self.last_metrics = DecodeMetrics(
-                            lang_gate_ms=lang_gate_ms,
-                            stt_ms=round((perf_counter() - t_start) * 1000),
-                            detected_lang=lang,
-                            p_ru=p_ru,
-                            p_en=p_en,
-                            cyrillic_ratio=cyr_ratio,
-                            rejected_reason=f"layer2:{cyr_reason}",
-                        )
-                        _log.info(
-                            "[timing] Subtitle dropped by Layer2 CyrillicGate (%s): text=%r",
-                            cyr_reason,
-                            text[:60],
-                        )
-                        return "", lang
-                    if strictness == "strict":
-                        # Also trim any trailing standalone English sentence if mixed punctuation crept in.
-                        cleaned_ru = russian_speech(text)
-                        if cleaned_ru:
-                            text = cleaned_ru
-
-                self.last_metrics = DecodeMetrics(
-                    lang_gate_ms=lang_gate_ms,
-                    stt_ms=round((perf_counter() - t_start) * 1000),
-                    detected_lang=lang,
-                    p_ru=p_ru,
-                    p_en=p_en,
-                    cyrillic_ratio=cyr_ratio,
-                )
-                return text, lang
-
+            args = (audio, stop, all_russian, mic, reference, stream_id, clock)
             try:
-                text, lang = run()
+                return self._decode(*args)
             except (RuntimeError, ValueError, MemoryError, OSError) as exc:
                 check_cancelled(stop)
                 if self.device == "CPU":
                     raise
                 _log.warning("Falling back to CPU: %s", type(exc).__name__)
                 self._fallback()
-                text, lang = run()
-            check_cancelled(stop)
-            if not text or is_junk(text):
-                return "", lang
-            if not mic and not reference and lang == "ru":
-                self.last_speech = time.monotonic()
-                if final:
-                    self.previous = text[-125:]
+                return self._decode(*args)
+
+    def _decode(self, audio, stop, all_russian, mic, reference, stream_id, clock):
+        start = perf_counter()
+        self.words = ()
+        voice = mic or reference
+        lang = "en" if mic else "ru"
+        detected = lang
+        ru = cis = en = ratio = gate_ms = 0.0
+
+        def finish(text, reason=""):
+            self.last_metrics = DecodeMetrics(
+                lang_gate_ms=round(gate_ms),
+                stt_ms=round((perf_counter() - start) * 1000),
+                detected_lang=detected,
+                p_ru=ru,
+                cis=cis,
+                p_en=en,
+                cyrillic_ratio=ratio,
+                rejected_reason=reason,
+            )
             return text, lang
+
+        detect = not (voice or all_russian)
+        detector = self.language_check or self.model
+        if detect and hasattr(detector, "detect_language"):
+            now = start if clock is None else clock
+            cached = self._detection
+            if (
+                stream_id is not None
+                and cached
+                and cached[0] == stream_id
+                and 0 <= now - cached[1] < 1.5
+            ):
+                evidence = cached[2]
+            else:
+                try:
+                    evidence = detector.detect_language(audio)
+                except (RuntimeError, ValueError, MemoryError, OSError):
+                    if self.language_check is None:
+                        raise
+                    self.language_check = None
+                    evidence = self.model.detect_language(audio)
+                self._detection = (stream_id, now, evidence)
+            detected, prob, ranking = evidence
+            ru, cis, en = probabilities(detected, prob, ranking)
+            gate_ms = (perf_counter() - start) * 1000
+            if not check_language_gate(*evidence)[0]:
+                if hasattr(self.model, "clear_encoded"):
+                    self.model.clear_encoded()
+                return finish("", "English")
+        check_cancelled(stop)
+        segments, info = self.model.transcribe(
+            audio,
+            task="transcribe",
+            language=lang,
+            beam_size=1 if voice else 3,
+            best_of=1 if voice else 3,
+            patience=1.0,
+            temperature=0.0,
+            condition_on_previous_text=False,
+            initial_prompt=None if voice else PRIMER,
+            hotwords=None if voice else HOTWORDS,
+            vad_filter=False,
+            no_repeat_ngram_size=4,
+            without_timestamps=voice,
+            word_timestamps=not voice,
+            no_speech_threshold=0.65,
+            compression_ratio_threshold=2.2,
+            log_prob_threshold=-1.1,
+            max_new_tokens=200 if voice else 120,
+        )
+        if detect and not hasattr(detector, "detect_language"):
+            detected = info.language
+            evidence = (
+                detected,
+                getattr(info, "language_probability", 0.0),
+                getattr(info, "all_language_probs", None),
+            )
+            ru, cis, en = probabilities(*evidence)
+            if not check_language_gate(*evidence)[0]:
+                return finish("", "English")
+        parts = []
+        words = []
+        for seg in segments:
+            check_cancelled(stop)
+            if is_junk(seg.text, seg.no_speech_prob, seg.compression_ratio):
+                continue
+            parts.append(seg.text.strip())
+            for w in getattr(seg, "words", None) or ():
+                words.append(Word(w.word, w.start, w.end))
+        text = " ".join(parts)
+        if is_junk(text) or not voice and len(text) > 20 and (text in PRIMER or text in HOTWORDS):
+            return finish("", "Silence / junk")
+        if not voice:
+            passed, ratio, reason = check_cyrillic_ratio(text)
+            if not passed:
+                return finish("", reason)
+        self.words = tuple(words)
+        return finish(text)

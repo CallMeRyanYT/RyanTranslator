@@ -219,7 +219,7 @@ class History(QListWidget):
         self.empty.setGeometry(self.viewport().rect())
         self.scheduleDelayedItemsLayout()
 
-    def add(self, english: str, original: str):
+    def add(self, english: str, original: str, key=None):
         self.empty.hide()
         bar = self.verticalScrollBar()
         follow = bar.maximum() - bar.value() < 40
@@ -228,9 +228,19 @@ class History(QListWidget):
         entry = Entry(datetime.now().strftime("%H:%M:%S"), english, original)
         item = QListWidgetItem(english)
         item.setData(Qt.ItemDataRole.UserRole, entry)
+        item.setData(Qt.ItemDataRole.UserRole + 1, key)
         self.addItem(item)
         if follow:
             self.scrollToBottom()
+
+    def refine(self, key, english):
+        for index in range(self.count() - 1, max(-1, self.count() - 10), -1):
+            item = self.item(index)
+            if item.data(Qt.ItemDataRole.UserRole + 1) == key:
+                old = item.data(Qt.ItemDataRole.UserRole)
+                item.setText(english)
+                item.setData(Qt.ItemDataRole.UserRole, Entry(old.time, english, old.original))
+                break
 
     def clear(self):
         super().clear()

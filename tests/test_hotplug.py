@@ -823,7 +823,7 @@ def test_loopbacks_sorted_default_physical_then_virtual_and_wheel_guarded(monkey
         encoding="utf-8",
     )
     migrated = Config.load(cfg_path)
-    assert migrated.settings_version == 5
+    assert migrated.settings_version == 6
     assert migrated.output_device.device_name == ""
 
     # Explicit v5 choice is preserved.

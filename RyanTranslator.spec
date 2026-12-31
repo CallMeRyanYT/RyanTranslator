@@ -39,6 +39,7 @@ info = VSVersionInfo(
 )
 datas = [
     ("src/ryantranslator/config/*.json", "ryantranslator/config"),
+    ("src/ryantranslator/ai/gigaam_worker.py", "ryantranslator/ai"),
     ("src/ryantranslator/voice_mic/rvc_engine.py", "ryantranslator/voice_mic"),
     ("src/ryantranslator/voice_mic/worker.py", "ryantranslator/voice_mic"),
     (".cache/llama-cpu/*.dll", "llama-cpu"),
@@ -73,6 +74,8 @@ for package in (
     "av",
     "psutil",
     "requests",
+    "httpx",
+    "h2",
     "packaging",
 ):
     datas += copy_metadata(package)
@@ -95,6 +98,9 @@ a = Analysis(
     ],
     excludes=[
         "torch",
+        "torchaudio",
+        "transformers",
+        "accelerate",
         "tensorflow",
         "jax",
         "IPython",

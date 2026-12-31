@@ -56,20 +56,23 @@ def test_tab_selection_and_safe_device_restore(dashboard):
     assert prefs.process_box.currentData() == 22
     prefs.mode.setCurrentIndex(1)
     assert prefs.process_box.isEnabled()
-    prefs.preset.setCurrentIndex(2)
+    prefs.preset.setCurrentIndex(5)
     assert w.cfg.preset == "large-v3-russian" and prefs.translator.isEnabled()
     prefs.preset.setCurrentIndex(0)
-    assert w.cfg.preset == "large-v3-turbo"
-    prefs.source.setCurrentIndex(1)
-    assert prefs.hide_english.isEnabled()
-    assert w.cfg.source == "auto"
+    assert w.cfg.preset == "gigaam_rnnt" and not prefs.context.isHidden()
+    prefs.context.setCurrentIndex(2)
+    assert w.cfg.future_context_ms == 640
+    prefs.all_russian.click()
+    assert w.cfg.all_russian and w.all_russian.isChecked()
+    w.all_russian.click()
+    assert not prefs.all_russian.isChecked()
 
 
 def test_final_only_transcript_and_clean_shutdown(dashboard, monkeypatch):
     w = dashboard
+    w.cfg.preset = "large-v3-turbo"
     w.cfg.overlay.live_drafts = True
     closed = Event()
-    allow_final = Event()
     captured = Event()
 
     class Engine:
@@ -81,10 +84,11 @@ def test_final_only_transcript_and_clean_shutdown(dashboard, monkeypatch):
             self.speech = Mock()
             progress("Loaded", 100)
 
-        def decode(self, samples, final, stop):
-            if final:
-                allow_final.wait(3)
-            return ("Привет!", "ru", 21)
+        def decode_window(self, samples, stop, stream_id, clock, all_russian):
+            from ryantranslator.ai.stream_stt import Word
+            from ryantranslator.ai.stt import DecodeMetrics
+
+            return (Word("Привет!", 0, 0.3),), DecodeMetrics(stt_ms=21)
 
         def translate(self, utterance, final, stop):
             return ai.Result("Hello!" if final else "Hel", "Привет!", "ru", 21, 14, True)
@@ -101,7 +105,7 @@ def test_final_only_transcript_and_clean_shutdown(dashboard, monkeypatch):
 
         def feed(self, frame):
             self.part += 1
-            return [audio.Utterance(1, frame, self.part == 2)]
+            return [audio.Utterance(1, frame, self.part == 2, end=0.8 + self.part * 0.1)]
 
     def capture(device, process, stop, receive, status, **kwargs):
         status("System • Headphones")
@@ -119,7 +123,6 @@ def test_final_only_transcript_and_clean_shutdown(dashboard, monkeypatch):
     wait_for(lambda: "21ms" in w.latency.text())
     assert w.history.count() == 0
     captured.set()
-    allow_final.set()
     wait_for(lambda: w.history.count() == 1)
     assert "Hello!\nПривет!" in w.history.export()
     assert "(Russian) Hello!" in w.history.export()

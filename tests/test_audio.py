@@ -70,25 +70,23 @@ def test_partial_timing_padding_and_finalization(monkeypatch):
     monkeypatch.setattr(vad, "Silero", _Scores)
     detector = Segmenter(silence_ms=450)
     assert not _feed(detector, 0, 30)
-    first, second = _feed(detector, 1, 47)
-    assert first.id == second.id and not first.final and not second.final
-    assert first.audio.size == (11 + 23) * FRAME
-    assert second.audio.size == (11 + 46) * FRAME
-    assert not _feed(detector, 0, 14)
+    items = _feed(detector, 1, 47)
+    assert items[0].audio.size == 25 * FRAME
+    assert items[-1].audio.size == (11 + 47) * FRAME
+    assert not any(i.final for i in _feed(detector, 0, 14))
     (final,) = _feed(detector, 0, 1)
-    assert final.id == first.id and final.final
-    assert final.audio.size == (11 + 47 + 5) * FRAME
+    assert final.id == items[0].id and final.final
+    assert final.audio.size == (11 + 47 + 15) * FRAME
     assert not detector.flush()
 
 
 def test_speech_cap_and_pause_cannot_leak_old_context(monkeypatch):
     monkeypatch.setattr(vad, "Silero", _Scores)
     detector = Segmenter()
-    items = _feed(detector, 1, 180)
-    finals = [item for item in items if item.final]
-    assert len(finals) == 1
-    assert 4.5 <= len(finals[0].audio) / 16000 <= 5.5
-    assert items[-1].id > finals[0].id
+    items = _feed(detector, 1, 300)
+    assert not any(i.final for i in items)
+    assert 5.95 <= len(items[-1].audio) / 16000 <= 6
+    assert items[-1].start > 3
     detector.reset()
     assert not detector.flush()
     assert not _feed(detector, 0.9, 1)

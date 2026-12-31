@@ -155,6 +155,42 @@ class Preferences(QObject):
         field(layout, title, slider_widget, number)
 
     def _audio_page(self, layout):
+        speech = card(layout)
+        speech.addWidget(label("Speech recognition", "title"))
+        self.preset = self._bind(
+            combo(
+                [
+                    ("GigaAM-v4 RNN-T · Recommended for Russian streaming", "gigaam_rnnt"),
+                    ("GigaAM-v4 CTC · Ultra-fast", "gigaam_ctc"),
+                    ("GigaAM-Multilingual-v2 · 21 CIS/EU languages", "gigaam_multi"),
+                    ("Whisper large-v3-turbo · Balanced fallback", "large-v3-turbo"),
+                    ("Whisper large-v3 · Heavy accents", "large-v3"),
+                    ("Whisper large-v3 Russian · Russian specialist", "large-v3-russian"),
+                ]
+            ),
+            "preset",
+        )
+        field(speech, "STT engine", self.preset)
+        self.context_label = label("Streaming context")
+        self.context_label.setFixedWidth(172)
+        self.context = self._bind(
+            combo(
+                [
+                    ("160 ms · Ultra-fast", 160),
+                    ("320 ms · Balanced", 320),
+                    ("640 ms · Max accent accuracy", 640),
+                ]
+            ),
+            "future_context_ms",
+        )
+        self.context.setAccessibleName("Streaming future context")
+        speech.addLayout(row(self.context_label, self.context))
+        self.all_russian = QCheckBox()
+        self.all_russian.setChecked(self.cfg.all_russian)
+        self.all_russian.toggled.connect(self.dashboard.all_russian.setChecked)
+        self.dashboard.all_russian.toggled.connect(self.all_russian.setChecked)
+        speech.addWidget(self.all_russian)
+        speech.addWidget(self._bind(QCheckBox("Clean noisy/muffled mics"), "denoise"))
         capture = card(layout)
         self.refresh_button = button("Refresh", self.refresh, "reload", "quiet")
         capture.addLayout(row(label("Audio capture", "title"), None, self.refresh_button))
@@ -175,17 +211,6 @@ class Preferences(QObject):
         capture.addWidget(self.change_note)
         ai = card(layout)
         ai.addWidget(label("Speech & translation", "title"))
-        self.preset = self._bind(
-            combo(
-                [
-                    ("Ultra-fast Turbo  ·  Large v3 Turbo (Recommended)", "large-v3-turbo"),
-                    ("Universal max accuracy  ·  Large v3", "large-v3"),
-                    ("Russian accent fine-tune  ·  Large v3 Russian", "large-v3-russian"),
-                ]
-            ),
-            "preset",
-        )
-        field(ai, "Whisper model", self.preset)
         self.load_button = button("Prepare model", self.dashboard.prepare, "export")
         self.model_status = label("Ready to prepare", "sub", True)
         ai.addLayout(row(self.model_status, None, self.load_button))
@@ -205,31 +230,12 @@ class Preferences(QObject):
             "translator",
         )
         field(ai, "Translator", self.translator)
-        self.source = self._bind(
-            combo(
-                [
-                    ("Russian Speech Only (Ignore English)", "ru"),
-                    ("Auto-detect (All languages)", "auto"),
-                ]
-            ),
-            "source",
-        )
-        field(ai, "Source language", self.source)
-        self.strictness = self._bind(
-            combo(
-                [
-                    ("Strict Russian-Only (Default)", "strict"),
-                    ("Allow Mixed Runglish", "mixed"),
-                ]
-            ),
-            "strictness",
-        )
-        field(ai, "Russian-Only gate", self.strictness)
-        self.hide_english = self._bind(QCheckBox("Hide English speech"), "hide_english")
+        self.polish = self._bind(QCheckBox("Instant OPUS + smart Qwen polish (400 ms)"), "smart_polish")
+        ai.addWidget(self.polish)
         self.fallback = self._bind(
             QCheckBox("Use Google if the translator is unavailable"), "web_fallback"
         )
-        ai.addLayout(row(self.hide_english, None, self.fallback))
+        ai.addWidget(self.fallback)
         self.endpoint_fields = []
         for key, hint in (
             ("endpoint", "Base URL ending in /v1"),
@@ -264,16 +270,23 @@ class Preferences(QObject):
         self.changed.emit()
 
     def _dependencies(self):
-        self.strictness.setEnabled(self.cfg.source == "ru")
-        self.hide_english.setVisible(self.cfg.source == "auto")
-        self.hide_english.setEnabled(self.cfg.source == "auto")
+        native = self.cfg.preset.startswith("gigaam_")
+        self.context_label.setVisible(native)
+        self.context.setVisible(native)
+        self.all_russian.setText(
+            "Show everything, including English (off filters English)"
+            if native
+            else "All-Russian VC · Skip language detection for heavy accents"
+        )
+        self.dashboard.all_russian.setText("Show English" if native else "All-Russian VC")
+        self.polish.setVisible(self.cfg.translator == "local")
         self.process_box.setEnabled(self.cfg.mode == "process")
         for entry in self.endpoint_fields:
             entry.setVisible(self.cfg.translator == "endpoint")
         self.fallback.setVisible(self.cfg.translator in ("local", "endpoint"))
         self.privacy.setText(
             {
-                "web": "Turbo Slang combines fast keep-alive translation with the local Russian slang/mat glossary (~150ms) and instant offline OPUS fallback.",
+                "web": "Google receives finalized text with slang hints. Drafts and offline fallback use local OPUS.",
                 "local": "Local Qwen2.5 1.5B runs on GPU (~1.2 GB VRAM, ~200ms) with instant OPUS previews and 4-turn context.",
                 "endpoint": "Your endpoint receives text, matching slang and recent context. Use HTTPS or localhost. No API key is saved.",
                 "offline": "Speech and translation stay 100% offline on this PC (~30ms OPUS RU → EN).",
@@ -503,9 +516,7 @@ class Preferences(QObject):
         self.update_bar = QProgressBar()
         self.update_bar.setTextVisible(False)
         self.update_bar.hide()
-        self.install_button = button(
-            "Download && install", self.install_update, "export", "primary"
-        )
+        self.install_button = button("Download && install", self.install_update, "export", "primary")
         self.install_button.hide()
         self.cancel_update_button = button("Cancel", self.cancel_update)
         self.cancel_update_button.hide()

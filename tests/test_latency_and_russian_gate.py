@@ -21,52 +21,20 @@ from ryantranslator.config import Config
 from ryantranslator.voice_mic import service, tts
 
 
-def test_layer1_language_gate_rejects_english_and_ambiguous_chunks():
-    # Hard-reject detected English
-    ok, _, _, reason = check_language_gate("en", 0.92, [("en", 0.92), ("ru", 0.03)])
-    assert not ok and reason == "detected_en"
-
-    # Hard-reject p_en >= 0.25 even if Whisper top-1 is Russian
-    ok, _, _, reason = check_language_gate("ru", 0.70, [("ru", 0.70), ("en", 0.25)])
-    assert not ok and "p_en" in reason
-
-    # Hard-reject p_ru < 0.65
-    ok, _, _, reason = check_language_gate("ru", 0.60, [("ru", 0.60), ("en", 0.10)])
-    assert not ok and "p_ru" in reason
-
-    # Hard-reject p_ru < 2.5 * p_en (e.g. p_ru=0.60..0.68 vs p_en=0.28 or p_ru=0.55 vs p_en=0.24)
-    ok, _, _, reason = check_language_gate("ru", 0.58, [("ru", 0.58), ("en", 0.24)])
-    assert not ok
-
-    # Genuine Russian passes strict mode cleanly
-    ok, p_ru, p_en, reason = check_language_gate("ru", 0.88, [("ru", 0.88), ("en", 0.06)])
-    assert ok and p_ru == pytest.approx(0.88) and p_en == pytest.approx(0.06) and reason == ""
-
-    # Mixed Runglish mode relaxes threshold for code-switched Russian while still rejecting English
-    ok_mixed, _, _, _ = check_language_gate("ru", 0.55, [("ru", 0.55), ("en", 0.30)], strictness="mixed")
-    assert ok_mixed
-    ok_en_mixed, _, _, _ = check_language_gate(
-        "en", 0.80, [("en", 0.80), ("ru", 0.15)], strictness="mixed"
-    )
-    assert not ok_en_mixed
+def test_english_gate_keeps_heavy_cis_accents():
+    scores = [("ru", 0.38), ("uk", 0.25), ("kk", 0.18), ("en", 0.05)]
+    ok, ru, en, reason = check_language_gate("ru", 0.38, scores)
+    assert ok and (ru, en, reason) == (0.38, 0.05, "")
+    assert not check_language_gate("en", 0.82)[0]
+    assert not check_language_gate("en", 0.42, [("en", 0.42), ("ru", 0.2)])[0]
+    assert check_language_gate("en", 0.42, [("en", 0.42), ("ru", 0.2), ("uk", 0.22)])[0]
 
 
 def test_layer2_cyrillic_ratio_and_layer3_english_echo_gates():
-    # Pure English / Latin speech is rejected
     assert not check_cyrillic_ratio("Hey bro push mid right now")[0]
-    assert not check_cyrillic_ratio("okay yeah да")[0]  # ratio 2/10 = 0.20 < 0.65
-    assert not check_cyrillic_ratio("а")[0]  # < 2 Cyrillic chars
-
-    # Genuine Russian and light gaming callout pass strict 0.65 ratio
-    ok_ru, ratio_ru, _ = check_cyrillic_ratio("Прикрой меня, иду на точку!")
-    assert ok_ru and ratio_ru == pytest.approx(1.0)
-    ok_callout, ratio_callout, _ = check_cyrillic_ratio("идем пушить mid")
-    assert ok_callout and ratio_callout >= 0.65
-
-    # Mixed Runglish mode allows heavier gaming English loanwords
-    assert not check_cyrillic_ratio("бро check discord mid", strictness="strict")[0]
-    assert check_cyrillic_ratio("бро чекни discord mid", strictness="mixed")[0]
-
+    assert not check_cyrillic_ratio("а right now")[0]
+    assert check_cyrillic_ratio("бро чекни discord mid")[0]
+    assert check_cyrillic_ratio("Прикрой меня!")[1] == pytest.approx(1)
     # Layer 3: English echo / already-English safety check
     assert normalized_levenshtein_similarity("Push mid right now", "Push mid right now!") == 1.0
     assert is_english_echo("Push mid right now", "Push mid right now!")
@@ -118,11 +86,11 @@ def test_pre_transcription_detect_language_blocks_english_without_decoding(
 
     eng = Engine(Config(preset="large-v3-turbo", translator="offline"), Mock(), Event())
     with caplog.at_level(logging.INFO):
-        # English & ambiguous clips are rejected at Layer 1 BEFORE transcribe() ever runs!
         assert eng.recognize("en_clip", True, Event()) is None
-        assert eng.recognize("ambiguous_clip", True, Event()) is None
-        assert transcribe_calls == []
-
+        assert not transcribe_calls
+        assert eng.recognize("ambiguous_clip", True, Event()).original == "Идем пушить mid!"
+        assert len(transcribe_calls) == 1
+        transcribe_calls.clear()
         # Latin-only transcript after RU detection is rejected at Layer 2!
         assert eng.recognize("latin_hallucination", True, Event()) is None
         assert len(transcribe_calls) == 1

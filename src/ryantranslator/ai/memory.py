@@ -34,8 +34,5 @@ def fast_llm_layers(free: int, reserve=0) -> int:
 
 
 def speech_precision(free: int, preset: str):
-    if preset == "large-v3-turbo":
-        # int8_float16 keeps large-v3-turbo at ~1.5-1.8 GB VRAM and maximizes throughput.
-        return "int8_float16"
-    fp16 = 4650
-    return "float16" if free >= fp16 else "int8_float16"
+    # Leave VRAM for the subtitle translator and voice converter.
+    return "int8_float16"

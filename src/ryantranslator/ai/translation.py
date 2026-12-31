@@ -10,21 +10,20 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
 
+import httpx
 import requests
-from requests.adapters import HTTPAdapter
 
 from .models import check_cancelled
 
-WEB_TIMEOUT = 1.2
+WEB_TIMEOUT = 1.0
 RETRY_DELAY = 30.0
 _log = logging.getLogger(__name__)
 _request_lock = Lock()
 _GTX_URL = "https://translate.googleapis.com/translate_a/single"
 
-_session = requests.Session()
-_adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
-_session.mount("https://", _adapter)
-_session.mount("http://", _adapter)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+_session = httpx.Client(http2=True, timeout=WEB_TIMEOUT)
+_fallback = requests.Session()
 
 # Expand spoken shorthand only on the copy passed to the offline model. The
 # displayed transcript and the optional web translator keep the actual words.
@@ -112,7 +111,7 @@ def _google(text: str, language: str, target="en") -> str:
 
     from deep_translator import google
 
-    google.requests = SimpleNamespace(get=partial(_session.get, timeout=WEB_TIMEOUT))
+    google.requests = SimpleNamespace(get=partial(_fallback.get, timeout=WEB_TIMEOUT))
     return google.GoogleTranslator(source=source, target=target).translate(text)
 
 
