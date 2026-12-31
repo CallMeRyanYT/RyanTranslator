@@ -22,6 +22,8 @@ _IID_RENDER = UUID("f294acfc-3146-4483-a7bf-addca7c260e2").bytes_le
 _CLSID_ENUMERATOR = UUID("bcde0395-e52f-467c-8e3d-c4579291692e").bytes_le
 _IID_ENUMERATOR = UUID("a95664d2-9614-4f35-a746-de8db63617e6").bytes_le
 _IID_METER = UUID("c02216f6-8c67-4b5b-9d00-d008e73e0064").bytes_le
+_IID_SESSION_MGR2 = UUID("77aa99a0-1bd6-484f-8bc7-2c654c9a9b6f").bytes_le
+_IID_SESSION_CTRL2 = UUID("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d").bytes_le
 _KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = (ct.c_byte * 16)(
     *UUID("00000003-0000-0010-8000-00aa00389b71").bytes_le
 )
@@ -445,6 +447,84 @@ def render_peak(device_name: str = "") -> float:
             finally:
                 _release(dev)
         return 0.0
+
+
+def audio_session_pids() -> dict[int, int]:
+    """Return `{pid: max_state}` (`1=Active`, `0=Inactive`) across active render endpoints."""
+    if sys.platform != "win32":
+        return {}
+    result: dict[int, int] = {}
+    with _apartment(), ExitStack() as cleanup:
+        devices = _PTR()
+        _check(_ole.CoCreateInstance(_CLSID_ENUMERATOR, None, 1, _IID_ENUMERATOR, byref(devices)))
+        cleanup.callback(_release, devices)
+        collection = _PTR()
+        enum = _method(devices, 3, DWORD, DWORD, POINTER(_PTR))
+        if enum(devices, 0, 1, byref(collection)) < 0 or not collection:
+            return {}
+        cleanup.callback(_release, collection)
+        count = DWORD()
+        _check(_method(collection, 3, POINTER(DWORD))(collection, byref(count)))
+        item = _method(collection, 4, DWORD, POINTER(_PTR))
+        for i in range(count.value):
+            dev = _PTR()
+            if item(collection, i, byref(dev)) < 0 or not dev:
+                continue
+            try:
+                mgr = _PTR()
+                if (
+                    _method(dev, 3, _PTR, DWORD, _PTR, POINTER(_PTR))(
+                        dev, _IID_SESSION_MGR2, 23, None, byref(mgr)
+                    )
+                    < 0
+                    or not mgr
+                ):
+                    continue
+                try:
+                    se = _PTR()
+                    if _method(mgr, 5, POINTER(_PTR))(mgr, byref(se)) < 0 or not se:
+                        continue
+                    try:
+                        sc = DWORD()
+                        if _method(se, 3, POINTER(DWORD))(se, byref(sc)) < 0:
+                            continue
+                        for j in range(sc.value):
+                            ctrl = _PTR()
+                            if _method(se, 4, DWORD, POINTER(_PTR))(se, j, byref(ctrl)) < 0 or not ctrl:
+                                continue
+                            try:
+                                state = DWORD()
+                                if _method(ctrl, 3, POINTER(DWORD))(ctrl, byref(state)) < 0:
+                                    continue
+                                if state.value == 2:  # AudioSessionStateExpired
+                                    continue
+                                ctrl2 = _PTR()
+                                if (
+                                    _method(ctrl, 0, _PTR, POINTER(_PTR))(
+                                        ctrl, _IID_SESSION_CTRL2, byref(ctrl2)
+                                    )
+                                    >= 0
+                                    and ctrl2
+                                ):
+                                    try:
+                                        pid = DWORD()
+                                        if _method(ctrl2, 14, POINTER(DWORD))(ctrl2, byref(pid)) >= 0:
+                                            pid_val = int(pid.value)
+                                            if pid_val > 4:
+                                                prev = result.get(pid_val, -1)
+                                                if int(state.value) > prev:
+                                                    result[pid_val] = int(state.value)
+                                    finally:
+                                        _release(ctrl2)
+                            finally:
+                                _release(ctrl)
+                    finally:
+                        _release(se)
+                finally:
+                    _release(mgr)
+            finally:
+                _release(dev)
+    return result
 
 
 class _NotifyClient(ct.Structure):

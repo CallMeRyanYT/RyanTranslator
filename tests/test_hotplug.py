@@ -1070,3 +1070,174 @@ def test_loopback_silent_stall_self_heals_and_wrong_device_live_switches(monkeyp
         t2.join(timeout=3.0)
         mgr.close()
     assert not t2.is_alive()
+
+
+def test_live_switch_between_system_and_discord_never_falls_back_to_game(monkeypatch):
+    import importlib
+
+    from ryantranslator.audio.capture import CaptureTarget
+
+    capture_mod = importlib.import_module("ryantranslator.audio.capture")
+    monkeypatch.setattr(capture_mod, "supports_process_loopback", lambda: True)
+
+    speakers = {
+        "index": 45,
+        "name": "Speakers (11- AQIRYS Carina Headset) [Loopback]",
+        "isLoopbackDevice": True,
+        "maxInputChannels": 2,
+        "defaultSampleRate": 48000,
+        "hostApi": 0,
+    }
+    fake_sd = _FakeSoundDevice([], default_in=-1, default_out=-1)
+    fake_pa = _FakePyAudioModule([speakers], default_idx=45)
+    mgr = AudioDeviceManager(reinit_delay=0.0, sd_module=fake_sd, pa_module=fake_pa)
+
+    system_calls = []
+    process_calls = []
+    discord_crashed = threading.Event()
+    discord_available = threading.Event()
+    discord_available.set()
+
+    def fake_system(audio, device, stop_ev, _on_audio):
+        system_calls.append(device["name"])
+        reconf = getattr(capture_mod._stream_context, "reconfigure", None)
+        while not stop_ev.is_set() and not (reconf and reconf.is_set()):
+            time.sleep(0.005)
+
+    def fake_process(pid, name, stop_ev, _on_audio, on_status, *, reconfigure=None):
+        process_calls.append((pid, name))
+        if not discord_available.is_set():
+            raise OSError(f"{name} is not running")
+        on_status(f"App • {name} ({pid})")
+        while not stop_ev.is_set() and not (reconfigure and reconfigure.is_set()):
+            if discord_crashed.is_set():
+                discord_crashed.clear()
+                discord_available.clear()
+                raise OSError(f"{name} exited")
+            time.sleep(0.005)
+
+    monkeypatch.setattr(capture_mod, "_system", fake_system)
+    monkeypatch.setattr(capture_mod, "_process", fake_process)
+
+    route = [CaptureTarget(mode="system")]
+    reconfigure = threading.Event()
+    stop = threading.Event()
+    statuses: list[str] = []
+
+    worker = threading.Thread(
+        target=capture,
+        args=(None, None, stop, lambda _c: None, statuses.append),
+        kwargs={
+            "manager": mgr,
+            "poll_interval": 0.05,
+            "route_getter": lambda: route[0],
+            "reconfigure": reconfigure,
+        },
+        daemon=True,
+    )
+    worker.start()
+    try:
+        # 1) Starts on System loopback.
+        _wait_for(lambda: len(system_calls) == 1)
+
+        # 2) Live switch to Per-app loopback -> Discord.exe (no Stop/Start needed!).
+        route[0] = CaptureTarget(mode="process", process_id=29996, process_name="Discord.exe")
+        reconfigure.set()
+        mgr.notify_device_change()
+        _wait_for(lambda: any("App • Discord.exe (29996)" in s for s in statuses))
+        assert len(system_calls) == 1
+
+        # 3) If Discord exits/restarts, wait for Discord — NEVER fall back to System (game audio!).
+        discord_crashed.set()
+        _wait_for(lambda: any("Waiting for Discord.exe..." in s for s in statuses))
+        time.sleep(0.15)
+        assert len(system_calls) == 1, "Must NEVER fall back to capturing game/system audio!"
+
+        # 4) Once Discord returns, auto-reattach cleanly.
+        discord_available.set()
+        _wait_for(lambda: len([s for s in statuses if "App • Discord.exe" in s]) >= 2)
+        assert len(system_calls) == 1
+
+        # 5) Switching to Per-app with no app selected prompts instead of capturing system/game.
+        route[0] = CaptureTarget(mode="process", process_id=None, process_name="")
+        reconfigure.set()
+        mgr.notify_device_change()
+        _wait_for(lambda: any("Select an application" in s for s in statuses))
+        assert len(system_calls) == 1
+
+        # 6) Live switch back to System loopback works cleanly.
+        route[0] = CaptureTarget(mode="system")
+        reconfigure.set()
+        mgr.notify_device_change()
+        _wait_for(lambda: len(system_calls) == 2)
+    finally:
+        stop.set()
+        worker.join(timeout=3.0)
+        mgr.close()
+    assert not worker.is_alive()
+
+
+def test_list_processes_prioritizes_active_audio_discord_root_and_ui_auto_selects(
+    monkeypatch, tmp_path
+):
+    import importlib
+
+    capture_mod = importlib.import_module("ryantranslator.audio.capture")
+
+    fake_procs = [
+        SimpleNamespace(pid=100, info={"ppid": 1, "name": "Discord.exe"}),  # stale root
+        SimpleNamespace(pid=29996, info={"ppid": 18080, "name": "Discord.exe"}),  # real root
+        SimpleNamespace(pid=31836, info={"ppid": 29996, "name": "Discord.exe"}),  # audio child
+        SimpleNamespace(pid=28768, info={"ppid": 34240, "name": "stalzoner.exe"}),
+    ]
+    monkeypatch.setattr(capture_mod.psutil, "process_iter", lambda _attrs: fake_procs)
+    monkeypatch.setattr(capture_mod, "_safe_audio_session_pids", lambda: {31836: 1, 28768: 1})
+
+    listed = capture_mod.list_processes()
+    assert listed[0] == (29996, "Discord.exe")
+    assert (31836, "Discord.exe") not in listed  # child collapsed into root
+
+    # Switching to Per-app loopback in UI auto-selects Discord.exe and hot-switches live!
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    fake_sd = _FakeSoundDevice([], default_in=-1, default_out=-1)
+    fake_pa = _FakePyAudioModule([])
+    mgr = AudioDeviceManager(reinit_delay=0.0, sd_module=fake_sd, pa_module=fake_pa)
+    window = Dashboard(Config(visible=False), interactive=False, audio_manager=mgr)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    try:
+        switched = []
+        window.session = type(
+            "StubSession",
+            (),
+            {
+                "stop": threading.Event(),
+                "prepare_only": False,
+                "switch_capture_route": lambda self, mode, dev, pid, pname: switched.append(
+                    (mode, pid, pname)
+                ),
+            },
+        )()
+        window.prefs._sources([], listed, "ok")
+        app.processEvents()
+
+        # Switch Capture mode -> Per-app loopback while live.
+        idx = window.prefs.mode.findData("process")
+        window.prefs.mode.setCurrentIndex(idx)
+        app.processEvents()
+
+        assert window.cfg.mode == "process"
+        assert window.cfg.process_id == 29996
+        assert window.cfg.process_name == "Discord.exe"
+        assert switched[-1] == ("process", 29996, "Discord.exe")
+        assert window.prefs.change_note.isHidden()
+    finally:
+        window.session = None
+        window.save_timer.stop()
+        window._cleanup_audio_hooks()
+        window.overlay.close()
+        window.hide()
+        window.deleteLater()
+        app.processEvents()
+        mgr.close()

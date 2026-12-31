@@ -460,14 +460,25 @@ class Dashboard(QMainWindow):
         if not self.session:
             self._set_source(source)
 
-    def apply_output_device(self):
+    def apply_capture_route(self):
         self.save_timer.start()
         self.use_default_button.hide()
+        self.prefs.change_note.hide()
         if self.session and not self.session.prepare_only and not self.session.stop.is_set():
-            if self.cfg.mode == "system":
+            if hasattr(self.session, "switch_capture_route"):
+                self.session.switch_capture_route(
+                    self.cfg.mode,
+                    self.cfg.output_device,
+                    self.cfg.process_id,
+                    self.cfg.process_name,
+                )
+            elif hasattr(self.session, "switch_output_device"):
                 self.session.switch_output_device(self.cfg.output_device)
-                return
-        self._settings()
+            return
+        self._settings_note()
+
+    def apply_output_device(self):
+        self.apply_capture_route()
 
     def use_default_output(self, _checked: bool = False):
         self.cfg.output_device = DeviceSpec("", DEFAULT_HOST_API, "loopback")
@@ -670,6 +681,11 @@ class Dashboard(QMainWindow):
             self.state.setText("No audio")
             self.note.setText(text)
             self.use_default_button.show()
+        elif text.startswith("Select an application "):
+            self.use_default_button.hide()
+            self.overlay.set_status("idle")
+            self.state.setText("Select app")
+            self.note.setText(text)
         elif text.startswith("Waiting for ") or text.startswith("Reconnecting"):
             self.use_default_button.hide()
             self.overlay.set_status("idle")

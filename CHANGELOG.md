@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.3.1 — Live Per-App Discord Isolation (Never Translate Game Audio)
+
+- Switching **Capture mode** (`System loopback` ↔ `Per-app loopback`) or changing the selected **Application** (e.g. `Discord.exe`) now hot-switches live capture immediately without stopping/restarting subtitles or reloading the speech model.
+- Fixed Per-app loopback silently falling back to **System loopback** (which translated game audio instead of Discord) if the target app restarted, hadn't launched yet, or wasn't selected yet; on Windows 10 21H2+/11 it now waits cleanly and auto-reattaches to the chosen app.
+- Auto-selects running voice apps (`Discord.exe`, `DiscordPTB.exe`, `DiscordCanary.exe`, `Vesktop.exe`) when switching to **Per-app loopback** with no app selected.
+- Upgraded process discovery (`list_processes`) to inspect Windows Core Audio sessions (`IAudioSessionManager2`) so the actual audio-producing `Discord.exe` root PID and active audio apps always rank first.
+
 ## v2.3.0 — Streaming subtitles and shared mic recognition
 
 - GigaAM-v4 RNN-T is the default speech engine. Audio & AI also offers GigaAM-v4 CTC, Multilingual-v2, three streaming contexts and three Whisper fallbacks. First use downloads the verified model and PyTorch runtime.

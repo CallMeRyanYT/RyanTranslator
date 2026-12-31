@@ -1,6 +1,13 @@
 """Output-only WASAPI, device hot-plug management, and real-time speech segmentation."""
 
-from .capture import capture, list_devices, list_processes, supports_process_loopback
+from .capture import (
+    PREFERRED_VOICE_APPS,
+    CaptureTarget,
+    capture,
+    list_devices,
+    list_processes,
+    supports_process_loopback,
+)
 from .devices import (
     DEFAULT_HOST_API,
     DeviceDiff,
@@ -29,6 +36,7 @@ __all__ = [
     "AudioDeviceManager",
     "AudioHotplugMonitor",
     "AudioRing",
+    "CaptureTarget",
     "DEFAULT_HOST_API",
     "Debouncer",
     "DeviceChangeFilter",
@@ -36,6 +44,7 @@ __all__ = [
     "DeviceInfo",
     "DeviceSnapshot",
     "DeviceSpec",
+    "PREFERRED_VOICE_APPS",
     "Segmenter",
     "StreamController",
     "Utterance",

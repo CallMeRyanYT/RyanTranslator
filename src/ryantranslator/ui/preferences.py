@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from ryantranslator import __version__
+from ryantranslator.audio.capture import PREFERRED_VOICE_APPS
 from ryantranslator.audio.devices import (
     DEFAULT_HOST_API,
     DeviceInfo,
@@ -194,9 +195,9 @@ class Preferences(QObject):
         capture = card(layout)
         self.refresh_button = button("Refresh", self.refresh, "reload", "quiet")
         capture.addLayout(row(label("Audio capture", "title"), None, self.refresh_button))
-        self.mode = self._bind(
-            combo([("System loopback", "system"), ("Per-app loopback", "process")]), "mode"
-        )
+        self.mode = combo([("System loopback", "system"), ("Per-app loopback", "process")])
+        self.mode.setCurrentIndex(max(0, self.mode.findData(self.cfg.mode)))
+        self.mode.currentIndexChanged.connect(self._mode_changed)
         field(capture, "Capture mode", self.mode)
         self.device_box = combo([("Default playback device", None)])
         self.device_box.activated.connect(self._device_selected)
@@ -304,8 +305,8 @@ class Preferences(QObject):
                 from ryantranslator.audio import list_processes, supports_process_loopback
 
                 message = (
-                    "If app capture fails, all sound from the selected output is captured. "
-                    "Live subtitles only listen to playback."
+                    "Per-app loopback isolates only the selected app (e.g. Discord.exe) and ignores game audio. "
+                    "Changes apply live."
                     if supports_process_loopback()
                     else "App capture requires Windows build 20348 or newer. Using system audio."
                 )
@@ -386,14 +387,58 @@ class Preferences(QObject):
             box.addItem(f"{title}  ·  PID {index}", index)
         if self.cfg.process_name:
             current = next(
-                (i for i, n in processes if n == self.cfg.process_name and i == self.cfg.process_id),
-                next((i for i, n in processes if n == self.cfg.process_name), None),
+                (
+                    i
+                    for i, n in processes
+                    if n.casefold() == self.cfg.process_name.casefold() and i == self.cfg.process_id
+                ),
+                next(
+                    (i for i, n in processes if n.casefold() == self.cfg.process_name.casefold()),
+                    None,
+                ),
             )
             if current is None:
                 box.addItem(f"{self.cfg.process_name} (unavailable)", self.cfg.process_id)
                 box.setCurrentIndex(box.count() - 1)
             else:
                 box.setCurrentIndex(box.findData(current))
+                if current != self.cfg.process_id:
+                    self.cfg.process_id = current
+                    if self.cfg.mode == "process" and hasattr(self.dashboard, "apply_capture_route"):
+                        self.dashboard.apply_capture_route()
+        elif self.cfg.mode == "process":
+            self._auto_select_voice_app(apply_live=True)
+
+    def _auto_select_voice_app(self, *, apply_live: bool = False) -> bool:
+        """When entering Per-app loopback with no app selected, auto-select Discord if running."""
+        if self.cfg.process_name or not self.processes:
+            return False
+        preferred = set(PREFERRED_VOICE_APPS)
+        match = next((item for item in self.processes if item[1].casefold() in preferred), None)
+        if match is None:
+            return False
+        pid, name = match
+        idx = self.process_box.findData(pid)
+        if idx >= 1:
+            self.process_box.setCurrentIndex(idx)
+        self.cfg.process_id = pid
+        self.cfg.process_name = name
+        if apply_live and hasattr(self.dashboard, "apply_capture_route"):
+            self.dashboard.apply_capture_route()
+        return True
+
+    def _mode_changed(self):
+        self.cfg.mode = self.mode.currentData()
+        self._dependencies()
+        if self.cfg.mode == "process":
+            if not self.cfg.process_name:
+                self._auto_select_voice_app(apply_live=False)
+            if not self.processes:
+                self.refresh(reason="mode")
+        if hasattr(self.dashboard, "apply_capture_route"):
+            self.dashboard.apply_capture_route()
+        else:
+            self.changed.emit()
 
     def _device_selected(self):
         spec = self.device_box.currentData()
@@ -405,7 +450,9 @@ class Preferences(QObject):
             )
         else:
             self.cfg.output_device = DeviceSpec("", DEFAULT_HOST_API, "loopback")
-        if hasattr(self.dashboard, "apply_output_device"):
+        if hasattr(self.dashboard, "apply_capture_route"):
+            self.dashboard.apply_capture_route()
+        elif hasattr(self.dashboard, "apply_output_device"):
             self.dashboard.apply_output_device()
         else:
             self.changed.emit()
@@ -413,7 +460,10 @@ class Preferences(QObject):
     def _process_selected(self):
         self.cfg.process_id = self.process_box.currentData()
         self.cfg.process_name = dict(self.processes).get(self.cfg.process_id, "")
-        self.changed.emit()
+        if hasattr(self.dashboard, "apply_capture_route"):
+            self.dashboard.apply_capture_route()
+        else:
+            self.changed.emit()
 
     def _overlay_page(self, layout):
         display = card(layout)

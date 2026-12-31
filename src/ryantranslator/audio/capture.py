@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
 
 import numpy as np
@@ -32,26 +33,77 @@ from .signal import Resampler
 AudioCallback = Callable[[np.ndarray], None]
 StatusCallback = Callable[[str], None]
 _stream_context = threading.local()
+PREFERRED_VOICE_APPS = ("discord.exe", "discordptb.exe", "discordcanary.exe", "vesktop.exe")
+
+
+@dataclass(frozen=True)
+class CaptureTarget:
+    """Live subtitle capture route (System loopback or isolated Per-app loopback)."""
+
+    mode: str = "system"
+    output_device: DeviceSpec = field(
+        default_factory=lambda: DeviceSpec("", DEFAULT_HOST_API, "loopback")
+    )
+    process_id: int | None = None
+    process_name: str = ""
 
 
 def supports_process_loopback() -> bool:
     return sys.getwindowsversion().build >= 20348
 
 
+def _safe_audio_session_pids() -> dict[int, int]:
+    try:
+        return _wasapi.audio_session_pids()
+    except Exception:
+        return {}
+
+
 def list_processes() -> list[tuple[int, str]]:
-    """Show the roots of multi-process applications such as Discord and Chrome."""
+    """Show the roots of multi-process applications, prioritizing voice apps and active audio."""
     processes = {
         p.pid: (p.info["ppid"], p.info["name"])
         for p in psutil.process_iter(["name", "ppid"])
         if p.pid > 4 and p.info["name"]
     }
-    roots = [
-        (pid, name)
-        for pid, (parent, name) in processes.items()
-        if parent not in processes or processes[parent][1].casefold() != name.casefold()
-    ]
-    preferred = {"discord.exe", "discordptb.exe", "discordcanary.exe", "vesktop.exe"}
-    return sorted(roots, key=lambda p: (p[1].casefold() not in preferred, p[1].casefold(), p[0]))
+    roots_map: dict[int, str] = {}
+    for pid, (parent, name) in processes.items():
+        if parent not in processes or processes[parent][1].casefold() != name.casefold():
+            roots_map[pid] = name
+
+    # Walk each active/registered Windows audio session PID up to its same-app root PID
+    # so apps actively producing audio (and the real audio-owning Discord tree) rank first.
+    session_states = _safe_audio_session_pids()
+    root_audio_rank: dict[int, int] = {}
+    for spid, state in session_states.items():
+        if spid not in processes:
+            continue
+        cur = spid
+        app_name = processes[cur][1].casefold()
+        seen: set[int] = set()
+        while cur in processes and cur not in seen:
+            seen.add(cur)
+            parent, _ = processes[cur]
+            if parent in processes and processes[parent][1].casefold() == app_name:
+                cur = parent
+            else:
+                break
+        if cur in roots_map:
+            rank = 0 if state == 1 else 1  # 0 = actively playing audio, 1 = registered session
+            if rank < root_audio_rank.get(cur, 2):
+                root_audio_rank[cur] = rank
+
+    preferred = set(PREFERRED_VOICE_APPS)
+    roots = list(roots_map.items())
+    return sorted(
+        roots,
+        key=lambda p: (
+            p[1].casefold() not in preferred,
+            root_audio_rank.get(p[0], 2),
+            p[1].casefold(),
+            p[0],
+        ),
+    )
 
 
 def _devices(audio) -> list[tuple[int, str]]:
@@ -108,9 +160,10 @@ def list_devices(manager: AudioDeviceManager | None = None) -> list[tuple[int, s
 def _resolve(items: list[tuple[int, str]], key: int | None, name: str) -> int | None:
     """Persist names as well as ephemeral PortAudio indices and Windows PIDs."""
     lookup = dict(items)
-    if key in lookup and (not name or lookup[key] == name):
+    if key in lookup and (not name or lookup[key].casefold() == name.casefold()):
         return key
-    return next((index for index, label in items if label == name), None)
+    target = name.casefold()
+    return next((index for index, label in items if label.casefold() == target), None)
 
 
 class _Sink:
@@ -138,7 +191,9 @@ class _Sink:
             self._output(samples)
 
 
-def _process(pid, name, stop, on_audio, on_status):
+def _process(
+    pid, name, stop, on_audio, on_status, *, reconfigure: threading.Event | None = None
+):
     if not supports_process_loopback():
         raise OSError("Windows build 20348 or newer required")
     if name:
@@ -147,12 +202,14 @@ def _process(pid, name, stop, on_audio, on_status):
         raise OSError("Application is not running")
     target = psutil.Process(pid)
     label = target.name()
-    if name and label != name:
+    if name and label.casefold() != name.casefold():
         raise OSError("Application changed")
     sink = _Sink(48000, 2, on_audio)
     next_check = 0
     with closing(_wasapi.process_pcm(pid, stop)) as packets:
         for packet in packets:
+            if reconfigure is not None and reconfigure.is_set():
+                return
             now = time.monotonic()
             if now >= next_check:
                 if not target.is_running():
@@ -349,6 +406,7 @@ def capture(
     manager: AudioDeviceManager | None = None,
     poll_interval: float = 1.5,
     target_getter: Callable[[], DeviceSpec | None] | None = None,
+    route_getter: Callable[[], CaptureTarget | None] | None = None,
     reconfigure: threading.Event | None = None,
     peak_fn: Callable[[str], float] | None = None,
     default_info_fn: Callable[[], tuple[str, float]] | None = None,
@@ -360,26 +418,59 @@ def capture(
     if stop.is_set():
         return
     fallback = ""
-    if process_id is not None or process_name:
-        try:
-            _process(process_id, process_name, stop, on_audio, on_status)
-            return
-        except (OSError, psutil.Error, ValueError, OverflowError) as exc:
-            if stop.is_set():
-                return
-            logging.warning("Application loopback failed: %s", exc)
-            fallback = "App unavailable • "
 
     mgr = manager or get_device_manager()
-    preferred_name = device_name.strip()
+    initial_route = route_getter() if route_getter is not None else None
+    if initial_route is not None:
+        capture_mode = "process" if initial_route.mode == "process" else "system"
+        proc_id = initial_route.process_id
+        proc_name = initial_route.process_name.strip()
+        preferred_name = initial_route.output_device.device_name.strip()
+        preferred_api = initial_route.output_device.host_api_name or DEFAULT_HOST_API
+    else:
+        capture_mode = "process" if (process_id is not None or process_name.strip()) else "system"
+        proc_id = process_id
+        proc_name = process_name.strip()
+        preferred_name = device_name.strip()
+        preferred_api = host_api_name or DEFAULT_HOST_API
+
     preferred_spec = (
-        DeviceSpec(preferred_name, host_api_name, "loopback") if preferred_name else None
+        DeviceSpec(preferred_name, preferred_api, "loopback") if preferred_name else None
     )
     legacy_index = device_index if not preferred_name else None
     last_name = preferred_name
+    waiting_label = ""
 
     def _sync_target() -> None:
-        nonlocal preferred_name, preferred_spec, legacy_index, last_name, waiting_label
+        nonlocal capture_mode, proc_id, proc_name, preferred_name, preferred_spec
+        nonlocal legacy_index, last_name, waiting_label, fallback
+        if route_getter is not None:
+            route = route_getter()
+            if route is not None:
+                new_mode = "process" if route.mode == "process" else "system"
+                new_pid = route.process_id
+                new_pname = route.process_name.strip()
+                new_dev = route.output_device.device_name.strip()
+                new_api = route.output_device.host_api_name or DEFAULT_HOST_API
+                if (
+                    new_mode != capture_mode
+                    or new_pid != proc_id
+                    or new_pname != proc_name
+                    or new_dev != preferred_name
+                    or (preferred_spec is not None and preferred_spec.host_api_name != new_api)
+                ):
+                    capture_mode = new_mode
+                    proc_id = new_pid
+                    proc_name = new_pname
+                    preferred_name = new_dev
+                    preferred_spec = (
+                        DeviceSpec(new_dev, new_api, "loopback") if new_dev else None
+                    )
+                    legacy_index = None
+                    last_name = new_dev
+                    waiting_label = ""
+                    fallback = ""
+            return
         if target_getter is None:
             return
         spec = target_getter()
@@ -423,13 +514,54 @@ def capture(
 
     controller = StreamController("subtitle_loopback", "pyaudiowpatch", _pause, _resume)
     mgr.register_stream(controller)
-    waiting_label = ""
 
     try:
         while not stop.is_set():
             if reconfigure is not None and reconfigure.is_set():
                 reconfigure.clear()
                 _sync_target()
+
+            if capture_mode == "process":
+                paused_ack.set()
+                if not supports_process_loopback():
+                    logging.warning("Application loopback failed: Windows build 20348 or newer required")
+                    fallback = "App unavailable • "
+                    capture_mode = "system"
+                    continue
+                if proc_id is None and not proc_name:
+                    msg = "Select an application (e.g. Discord.exe) in Audio & AI"
+                    if waiting_label != msg:
+                        waiting_label = msg
+                        on_status(msg)
+                    rev = mgr.revision
+                    mgr.wait_for_refresh(rev, stop, timeout=poll_interval, wake=reconfigure)
+                    continue
+                try:
+                    if reconfigure is not None:
+                        _process(proc_id, proc_name, stop, on_audio, on_status, reconfigure=reconfigure)
+                    else:
+                        _process(proc_id, proc_name, stop, on_audio, on_status)
+                except (OSError, psutil.Error, ValueError, OverflowError) as exc:
+                    if stop.is_set():
+                        return
+                    if reconfigure is not None and reconfigure.is_set():
+                        continue
+                    # Never silently fall back to system loopback (which would translate game audio)
+                    # when the user explicitly chose Per-app loopback on a supported Windows build.
+                    app_label = proc_name or f"PID {proc_id}"
+                    logging.warning("Application loopback waiting for %s: %s", app_label, exc)
+                    if waiting_label != app_label:
+                        waiting_label = app_label
+                        on_status(f"Waiting for {app_label}...")
+                    rev = mgr.revision
+                    mgr.wait_for_refresh(rev, stop, timeout=poll_interval, wake=reconfigure)
+                    continue
+                else:
+                    if stop.is_set():
+                        return
+                    if reconfigure is not None and reconfigure.is_set():
+                        continue
+                    return
 
             if pause_requested.is_set():
                 paused_ack.set()

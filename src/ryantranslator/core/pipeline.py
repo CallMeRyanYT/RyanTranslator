@@ -51,13 +51,34 @@ class Session(QObject):
         with self._output_lock:
             return deepcopy(self.config.output_device)
 
-    def switch_output_device(self, spec) -> None:
+    def _current_capture_route(self):
+        from ryantranslator.audio import CaptureTarget
+
+        with self._output_lock:
+            return CaptureTarget(
+                mode=self.config.mode,
+                output_device=deepcopy(self.config.output_device),
+                process_id=self.config.process_id,
+                process_name=self.config.process_name,
+            )
+
+    def switch_capture_route(self, mode: str, output_device, process_id: int | None, process_name: str) -> None:
         from ryantranslator.audio import get_device_manager
 
         with self._output_lock:
-            self.config.output_device = deepcopy(spec)
+            self.config.mode = mode
+            self.config.output_device = deepcopy(output_device)
+            self.config.process_id = process_id
+            self.config.process_name = process_name
         self._output_reconfigure.set()
         get_device_manager().notify_device_change()
+
+    def switch_output_device(self, spec) -> None:
+        with self._output_lock:
+            mode = self.config.mode
+            pid = self.config.process_id
+            pname = self.config.process_name
+        self.switch_capture_route(mode, spec, pid, pname)
 
     def _reset_stream(self):
         self.generation += 1
@@ -297,6 +318,7 @@ class Session(QObject):
             host_api_name=cfg.output_device.host_api_name,
             process_name=cfg.process_name if process else "",
             target_getter=self._current_output_spec,
+            route_getter=self._current_capture_route,
             reconfigure=self._output_reconfigure,
         )
         if not self.stop.is_set():
