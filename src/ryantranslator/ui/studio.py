@@ -448,10 +448,10 @@ class Studio(QObject):
         self.mode.setEnabled(free)
         self._profile_status()
         self.importer.setEnabled(free)
-        self.auto.setEnabled(free and (off or self.dataset.exists()))
+        self.auto.setEnabled(free)
         self.local.setEnabled(free)
         self.send.setEnabled(free)
-        self.record.setEnabled(free and off)
+        self.record.setEnabled(free)
         self.export.setEnabled(free and self.dataset.exists())
         self.pause.setEnabled(self.recording)
         self.stop_record.setEnabled(self.recording)
@@ -705,11 +705,20 @@ class Studio(QObject):
             return
         self.busy = stop = Event()
         self.recording = action == "record"
+        needs_mic = action == "record" or (action == "pitch" and not self.dataset.exists())
+        muted_vc = bool(needs_mic and self.service.enabled)
+        if muted_vc:
+            self.service.gate.set_muted(True)
         if self.recording:
             self.finish.clear()
             self.paused.clear()
             self.pause.setText("Pause")
-            self._record_progress("Starting microphone…", 0)
+            self._record_progress(
+                "Starting microphone (VC muted during take)…"
+                if muted_vc
+                else "Starting microphone…",
+                0,
+            )
         cfg = deepcopy(self.cfg)
         phrase = self.phrase.text()
         self._sync()
@@ -719,9 +728,14 @@ class Studio(QObject):
         def work():
             try:
                 if action == "record":
+                    def report_record(text, ticks):
+                        if muted_vc and text == "Recording":
+                            text = "Recording (VC muted) • Stop saves locally"
+                        self.record_progress.emit(text, ticks)
+
                     data = router.record(
                         cfg.mic_device,
-                        self.record_progress.emit,
+                        report_record,
                         stop,
                         seconds=420,
                         paused=self.paused,
@@ -765,6 +779,9 @@ class Studio(QObject):
                     message = f"{self.voices.hint or self.voices.backend} • {ru} ({phonetic(ru)})"
             except Exception as exc:
                 message = str(exc) or type(exc).__name__
+            finally:
+                if muted_vc and self.service.enabled and not self.service.reconnecting:
+                    self.service.gate.set_muted(False)
             self.done.emit("Cancelled" if stop.is_set() else message)
 
         background(work)

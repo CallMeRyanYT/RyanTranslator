@@ -76,6 +76,7 @@ QPushButton:pressed { background: #353541; }
 QPushButton#primary { background: #E11D48; border: none; padding: 12px 20px; font-weight: 650; color: white; }
 QPushButton#primary:hover { background: #F02B56; }
 QPushButton#primary:pressed { background: #B7183B; }
+QPushButton#primary:disabled { background: #3A222A; color: #8C7D82; }
 QPushButton#quiet { background: transparent; color: #CBCBD6; border-color: transparent; }
 QPushButton#quiet:hover { background: #282831; color: white; }
 QPushButton#tab { background: transparent; color: #A5A5B6; border: none; border-radius: 0; border-bottom: 2px solid transparent; padding: 11px 10px; }

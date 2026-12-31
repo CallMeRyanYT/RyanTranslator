@@ -606,6 +606,7 @@ def record(
         mgr.register_stream(controller)
         source.start()
 
+    progress("Recording", 0)
     audio = np.empty(seconds * RATE, dtype=np.float32)
     aborted = False
     try:

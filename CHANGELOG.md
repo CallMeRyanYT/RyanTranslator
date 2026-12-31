@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.3.2 — Allow RVC Dataset Recording While Virtual Mic Is Active
+
+- Fixed **RVC dataset recorder → Start** (and **Auto-Match Pitch**) being locked out whenever Virtual Mic is turned on (including auto-start on launch).
+- Recording a dataset take or pitch sample now works directly while Virtual Mic is live—temporarily muting VC passthrough during the take so Discord doesn't hear your recording script, then automatically unmuting when you stop.
+- Added distinct disabled styling for primary buttons so disabled actions no longer appear clickable, and immediately show `"Recording"` as soon as capture begins.
+
 ## v2.3.1 — Live Per-App Discord Isolation (Never Translate Game Audio)
 
 - Switching **Capture mode** (`System loopback` ↔ `Per-app loopback`) or changing the selected **Application** (e.g. `Discord.exe`) now hot-switches live capture immediately without stopping/restarting subtitles or reloading the speech model.

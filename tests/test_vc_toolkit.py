@@ -320,3 +320,57 @@ def test_voice_shortcuts_type_cancel_copy_replay_and_toggles(tmp_path, monkeypat
     studio.close()
     window.deleteLater()
     app.processEvents()
+
+
+def test_rvc_dataset_recorder_works_while_virtual_mic_is_live(tmp_path, monkeypatch):
+    import time
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from ryantranslator.ui.dashboard import Dashboard
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = Dashboard(Config(visible=False), interactive=False)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    studio = window.studio
+    try:
+        # Simulate Virtual Mic already ON (default auto-start behavior).
+        studio.service.enabled = True
+        studio.service.gate.set_muted(False)
+        studio._sync()
+        app.processEvents()
+
+        assert studio.record.isEnabled()
+        assert studio.auto.isEnabled()
+
+        muted_during_record = []
+
+        def fake_record(mic, progress, stop, *, seconds=5, paused=None, finish=None, manager=None):
+            muted_during_record.append(studio.service.gate.muted)
+            progress("Recording", 10)
+            return tone(220, 0.5)
+
+        monkeypatch.setattr(router, "record", fake_record)
+        studio.record.click()
+
+        deadline = time.monotonic() + 3.0
+        while studio.busy is not None:
+            app.processEvents()
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        app.processEvents()
+
+        assert muted_during_record == [True]
+        assert not studio.service.gate.muted
+        assert studio.dataset.is_file()
+        assert studio.export.isEnabled()
+    finally:
+        studio.service.enabled = False
+        window.overlay.hide()
+        window.save_timer.stop()
+        studio.close()
+        window.deleteLater()
+        app.processEvents()
