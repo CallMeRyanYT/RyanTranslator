@@ -55,7 +55,9 @@ def self_test(window, wav: Path | None):
 
         os.environ.pop("LLAMA_CPP_LIB_PATH", None)
         os.environ.pop("MTMD_CPP_LIB", None)
-        if not llama_cpp.Llama or not Path(tts.__file__).with_name("worker.py").is_file():
+        if not llama_cpp.Llama or not all(
+            Path(tts.__file__).with_name(name).is_file() for name in ("worker.py", "rvc_engine.py")
+        ):
             raise RuntimeError("Missing native model components")
     if tray_icon(True).isNull() or not (edge_tts.Communicate and sounddevice.Stream):
         raise RuntimeError("Missing voice or tray components")
@@ -77,7 +79,7 @@ def self_test(window, wav: Path | None):
         try:
             audio = voices.synthesize(
                 "Проверка звука.",
-                Config(voice="silero"),
+                Config(voice="aidar"),
                 lambda text, percent: logging.info("%s %d%%", text, percent),
                 Event(),
             )

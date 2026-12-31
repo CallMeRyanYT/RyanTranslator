@@ -105,14 +105,19 @@ class Hotkeys(QAbstractNativeEventFilter):
         app.installNativeEventFilter(self)
 
     def set_master(self, key, callback):
-        flags, vk = shortcut(key)
+        return self.bind(MASTER, key, callback)
+
+    def bind(self, identifier, key, callback):
         if sys.platform != "win32":
             return False
-        if MASTER in self.bound:
-            self.api.UnregisterHotKey(self.hwnd, MASTER)
-            del self.bound[MASTER]
-        if self.api.RegisterHotKey(self.hwnd, MASTER, flags, vk):
-            self.bound[MASTER] = callback
+        params = shortcut(key) if key else None
+        if identifier in self.bound:
+            self.api.UnregisterHotKey(self.hwnd, identifier)
+            del self.bound[identifier]
+        if not key:
+            return True
+        if self.api.RegisterHotKey(self.hwnd, identifier, *params):
+            self.bound[identifier] = callback
             return True
         return False
 

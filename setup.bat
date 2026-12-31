@@ -22,7 +22,7 @@ if errorlevel 1 (
 if errorlevel 1 echo CPU-only llama.cpp library unavailable. Local OPUS remains available.
 if /i "%~1"=="--voice" (
   "%PY%" -m ryantranslator.voice_mic.runtime
-  if errorlevel 1 echo Optional PyTorch and qwen-tts installation failed. Voice Studio will retry on first use.
+  if errorlevel 1 echo Optional Silero and RVC runtime installation failed. Voice Studio will retry on first use.
 )
 "%PY%" -m pip install -r requirements-cuda.txt
 if errorlevel 1 echo CUDA libraries unavailable. CPU mode remains available.

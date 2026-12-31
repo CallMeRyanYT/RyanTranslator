@@ -11,6 +11,9 @@ _PLACEHOLDER_RE = re.compile(r"\bQZX\s*(\d+)\s*Q\b", re.IGNORECASE)
 
 class Glossary:
     def __init__(self, path=None):
+        from ryantranslator.voice_mic.language import Names
+
+        self.names = Names(path.with_name("nicknames.json") if path else None)
         self.path = path or data_dir() / "slang_glossary.json"
         self.lock = RLock()
         self.base = json.loads(BUILTIN.read_text(encoding="utf8"))

@@ -18,10 +18,7 @@ UV = (
     "uv-0.8.22-py3-none-win_amd64.whl"
 )
 UV_HASH = "cda349c9ea53644d8d9ceae30db71616b733eb5330375ab4259765aef494b74e"
-EXTRAS = (
-    "transformers==4.57.3 accelerate==1.12.0 librosa==0.11.0 soundfile==0.13.1 "
-    "sox==1.5.0 onnxruntime==1.23.2 einops==0.8.1 numpy==2.2.6 huggingface-hub==0.36.0"
-)
+EXTRAS = "transformers==4.57.3 librosa==0.11.0 soundfile==0.13.1 numpy==2.2.6 huggingface-hub==0.36.0"
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _install = Lock()
 
@@ -58,7 +55,7 @@ def verified_download(url, digest, stop, limit=55 * 1024 * 1024):
 def prepare(progress, stop):
     root = data_dir() / "voice-runtime"
     python = root / "Scripts" / "python.exe"
-    ready = root / ".qwen-0.1.1-ready"
+    ready = root / ".voice-2-ready"
     with _install:
         check_cancelled(stop)
         if ready.exists() and python.is_file():
@@ -94,8 +91,6 @@ def prepare(progress, stop):
         if not python.exists():
             run("venv", "--managed-python", "--python", "3.11", "--allow-existing", root)
         base = ["pip", "install", "--python", python]
-        progress("Installing Qwen speech libraries", 5)
-        run(*base, "--no-deps", "qwen-tts==0.1.1")
         progress("Installing PyTorch • first setup may take several minutes", 10)
         try:
             from ryantranslator.ai.device import _gpu_name
@@ -123,7 +118,7 @@ def prepare(progress, stop):
                 "--index-strategy",
                 "unsafe-best-match",
             )
-        progress("Installing voice tokenizer and audio tools", 75)
+        progress("Installing local speech and audio tools", 75)
         run(*base, *EXTRAS.split())
         ready.touch()
         return python
@@ -131,3 +126,46 @@ def prepare(progress, stop):
 
 if __name__ == "__main__":
     print(prepare(lambda message, _: print(message, flush=True), Event()))
+
+
+def prepare_rvc(python, progress, stop):
+    """Extract only the network modules. The package entrypoint pulls a separate training stack."""
+    root = python.parents[1]
+    lib = root / "networks-0.1.5"
+    with _install:
+        if not (lib / ".ready").exists():
+            progress("Installing RVC inference networks", 2)
+            wheel = verified_download(
+                "https://files.pythonhosted.org/packages/ab/3f/51045f6ea89ceda7026b89c1cfcac8f0128b1de00bfeb98ff29fba1def33/rvc_python-0.1.5-py3-none-any.whl",
+                "d2dfd7e20e32062952382b0846979f5cde5f319266dee0599136349f5b521ab0",
+                stop,
+            )
+            with zipfile.ZipFile(io.BytesIO(wheel)) as package:
+                for path in package.namelist():
+                    if path.startswith("rvc_python/lib/") and path.endswith(".py") or "LICENSE" in path:
+                        package.extract(path, lib)
+            (lib / ".ready").touch()
+        if not (lib / ".faiss").exists():
+            progress("Preparing optional index retrieval", 3)
+            try:
+                result = subprocess.run(
+                    [
+                        root.parent / "uv-0.8.22.exe",
+                        "pip",
+                        "install",
+                        "--python",
+                        python,
+                        "--no-deps",
+                        "faiss-cpu==1.12.0",
+                    ],
+                    creationflags=HIDDEN,
+                    env=environment(),
+                    timeout=100,
+                    capture_output=True,
+                )
+                if not result.returncode:
+                    (lib / ".faiss").touch()
+            except (OSError, subprocess.TimeoutExpired):
+                progress("Optional index retrieval unavailable", 4)
+            check_cancelled(stop)
+    return lib

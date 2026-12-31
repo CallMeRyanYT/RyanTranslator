@@ -80,17 +80,17 @@ def test_nested_voice_files_have_independent_hashes(monkeypatch, tmp_path):
     snapshot = models.Snapshot(
         "test", "1", {k: (len(b), hashlib.sha256(b).hexdigest()) for k, b in files.items()}
     )
-    monkeypatch.setitem(models.SNAPSHOTS, "qwen3-tts", snapshot)
+    monkeypatch.setitem(models.SNAPSHOTS, "nested-test", snapshot)
     for k, b in files.items():
-        f = tmp_path / "qwen3-tts" / k
+        f = tmp_path / "nested-test" / k
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(b)
     monkeypatch.setattr(models, "_fetch", lambda *_: pytest.fail("unexpected download"))
-    models.prepare_models(tmp_path, "qwen3-tts", True, lambda *_: None, Event())
+    models.prepare_models(tmp_path, "nested-test", True, lambda *_: None, Event())
 
 
 def test_endpoint_token_is_not_serialized(tmp_path):
     cfg = Config()
     cfg.api_key = "fake-api-key"
     cfg.save(tmp_path / "config.json")
-    assert "fake-api-key" not in (tmp_path / "config.json").read_text()
+    assert "fake-api-key" not in (tmp_path / "config.json").read_text(encoding="utf8")

@@ -39,6 +39,7 @@ info = VSVersionInfo(
 )
 datas = [
     ("src/ryantranslator/config/*.json", "ryantranslator/config"),
+    ("src/ryantranslator/voice_mic/rvc_engine.py", "ryantranslator/voice_mic"),
     ("src/ryantranslator/voice_mic/worker.py", "ryantranslator/voice_mic"),
     (".cache/llama-cpu/*.dll", "llama-cpu"),
     ("assets/mark.svg", "assets"),

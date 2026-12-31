@@ -1,18 +1,29 @@
 """Voice setup, explicit recording and local-by-default test playback."""
 
 from copy import deepcopy
+from pathlib import Path
 from threading import Event
 
-from PySide6.QtCore import QObject, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QCheckBox, QFileDialog, QLineEdit
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QFileDialog,
+    QKeySequenceEdit,
+    QLineEdit,
+    QProgressBar,
+)
 
 from ryantranslator.audio.devices import DEFAULT_HOST_API, DeviceInfo, DeviceSpec, match_device
+from ryantranslator.config import data_dir
 from ryantranslator.core.hotkeys import HOLD
-from ryantranslator.voice_mic import router
+from ryantranslator.voice_mic import dataset, profiles, router, soundboard
 from ryantranslator.voice_mic.service import VoiceService, background
-from ryantranslator.voice_mic.tts import read_audio, save_sample
+from ryantranslator.voice_mic.tts import read_audio
 
+from .hud import TypeBar
 from .preferences import combo, field, slider
 from .widgets import LevelMeter, button, card, label, page, row
 
@@ -20,11 +31,15 @@ from .widgets import LevelMeter, button, card, label, page, row
 class Studio(QObject):
     scanned = Signal(object, object, str)
     done = Signal(str)
+    board_ready = Signal(str)
+    record_progress = Signal(str, int)
+    pitch_ready = Signal(int)
 
     def __init__(self, stack, dashboard):
         super().__init__(dashboard)
         self.dashboard = dashboard
         self.cfg = dashboard.cfg
+        self.cache_requested = self.cfg.board_enabled
         self.service = VoiceService(dashboard.pool, manager=dashboard.audio_manager)
         self.voices = self.service.voices
         self.busy = None
@@ -56,12 +71,15 @@ class Studio(QObject):
         self.mic = combo([])
         self.cable = combo([])
         self.key = combo([(key, key) for key in HOLD])
+        self.mode = combo(
+            [("Default Russian Voices", "default_voices"), ("Ryan Profile (RVC)", "ryan_rvc")]
+        )
+        self.mode.setCurrentIndex(max(0, self.mode.findData(self.cfg.voice_mode)))
         self.voice = combo(
-            [
-                ("Dmitry  ·  Fast Russian Neural (~200ms · 0 VRAM)", "dmitry"),
-                ("Svetlana  ·  Fast Russian Neural (~200ms · 0 VRAM)", "svetlana"),
-                ("Silero  ·  Aidar (Instant Offline CPU · ~80ms)", "silero"),
-                ("Cloned Voice  ·  Qwen3-TTS (Slower)", "clone"),
+            [("Dmitry  ·  Online Neural", "dmitry"), ("Svetlana  ·  Online Neural", "svetlana")]
+            + [
+                (name.title() + "  ·  Offline Silero", name)
+                for name in ("aidar", "eugene", "baya", "kseniya", "xenia")
             ]
         )
         self.key.setCurrentIndex(max(0, self.key.findData(self.cfg.ptt_key)))
@@ -70,7 +88,8 @@ class Studio(QObject):
             (self.mic, "Real microphone", "mic_device"),
             (self.cable, "Virtual output", "cable_device"),
             (self.key, "Hold to translate", "ptt_key"),
-            (self.voice, "Russian voice", "voice"),
+            (self.mode, "Voice mode", "voice_mode"),
+            (self.voice, "Voice preset", "voice"),
         ]:
             field(controls, title, widget)
             widget.activated.connect(
@@ -84,25 +103,19 @@ class Studio(QObject):
         self.percent.setFixedWidth(42)
         volume.valueChanged.connect(self._volume)
         field(controls, "Local sidetone", volume, self.percent)
-        speed = slider(-20, 40, self.cfg.voice_speed)
-        self.speed_label = label(f"{self.cfg.voice_speed:+d}%", "value")
-        self.speed_label.setFixedWidth(48)
-        speed.valueChanged.connect(self._speed)
-        field(controls, "Voice speed", speed, self.speed_label)
-        self.timing = label("STT: — | TR: — | TTS: — | Total: —", "sub")
+        self.timing = label("STT: — | TR: — | TTS: — | RVC: — | Total: —", "sub")
         field(controls, "Voice latency", self.timing)
         toggles = []
         for key, title in (
             ("normalize_voice", "Match volume"),
             ("mute_processing", "Mute while translating"),
-            ("offload_tts", "Offload idle voice model"),
         ):
             control = QCheckBox(title)
             control.setChecked(getattr(self.cfg, key))
             control.toggled.connect(lambda value, key=key: self._change(key, value))
             toggles.append(control)
         controls.addLayout(row(*toggles, None))
-        self.settings = [self.mic, self.cable, self.key, self.voice, *toggles]
+        self.settings = [self.mic, self.cable, self.key, *toggles]
         controls.addWidget(
             label(
                 "Hold the key to mute the cable and record English. Release to speak Russian. Esc cancels. "
@@ -112,48 +125,159 @@ class Studio(QObject):
             )
         )
 
-        profile = card(layout)
-        self.profile = label("", "chip")
-        profile.addLayout(row(label("My voice", "title"), None, self.profile))
-        profile.addWidget(
-            label(
-                "Record your own voice in a quiet room or import a 5–15 s WAV. Read this script at a natural pace, "
-                "or replace it with the exact words you recorded in English or Russian.",
-                "sub",
-                True,
+        self.bar = TypeBar()
+        self.bar.submitted.connect(self._typed)
+        self.bar.dismissed.connect(self.service.typing.clear)
+        self.service.alert.connect(self._alert)
+        self.tasks = Event()
+        self.board_stop = Event()
+        self.debounce = QTimer(self, singleShot=True, interval=650)
+        self.debounce.timeout.connect(self._render)
+        self.delivery = QButtonGroup(self)
+        pills = []
+        for name in ("Chill", "Normal", "Hyped"):
+            pill = button(name, lambda _, n=name: self._change("delivery", n))
+            pill.setCheckable(True)
+            pill.setChecked(self.cfg.delivery == name)
+            pill.setStyleSheet(
+                "QPushButton { border-radius:15px; padding:7px 18px; } QPushButton:checked { background:#E11D48; color:white; }"
             )
+            self.delivery.addButton(pill)
+            pills.append(pill)
+        field(controls, "Delivery", *pills, None)
+        self._slider(controls, "Release tail", "tail_ms", 0, 300, unit=" ms")
+        self._slider(controls, "Mic noise gate", "noise_gate", -65, -15, unit=" dB")
+        self.type_edit = QKeySequenceEdit(QKeySequence(self.cfg.type_key))
+        self.type_edit.setMaximumSequenceLength(1)
+        self.type_edit.editingFinished.connect(self._type_key)
+        field(
+            controls,
+            "Type to speak",
+            self.type_edit,
+            label("English or /ru  •  Enter sends to VC  •  Esc cancels", "sub"),
         )
-        self.script = QLineEdit(
-            "Hey, can you hear me? I’m playing with friends tonight. Give me a second, I’ll meet you by the bridge."
+        self.keys_note = label(
+            "Ctrl+Shift+C   Copy subtitle       Ctrl+Shift+R   Replay last three", "sub", True
         )
-        self.script.setPlaceholderText("Enter the exact English or Russian words in the sample")
-        self.script.setAccessibleName("Words in the reference sample")
-        self.script.setMaxLength(500)
-        profile.addWidget(self.script)
-        self.record = button("Record my voice (10 s)", lambda: self._work("record"), "mic")
-        self.load = button("Import WAV", self._import)
-        self.play = button("Play sample", lambda: self._work("play"), "play")
-        self.build = button("Build voice profile", lambda: self._work("build"), "chip")
-        profile.addLayout(row(self.record, self.load, self.play, None, self.build))
-        self.consent = label(
-            "Sample and voice prompt stay in AppData. The first local setup downloads PyTorch and speech models.",
+        controls.addWidget(self.keys_note)
+
+        profile = card(layout)
+        self.profile = label("No profile", "chip")
+        self.importer = button("Import .pth or .zip", self._import, "export")
+        self.preload = button("Preload", self._preload)
+        profile.addLayout(
+            row(label("Ryan RVC Profile", "title"), self.profile, None, self.importer, self.preload)
+        )
+        self.progress = QProgressBar()
+        self.progress.hide()
+        profile.addWidget(self.progress)
+        self.message = label(
+            "Import a trusted Applio export. You can add an optional .index after choosing a .pth.",
             "sub",
             True,
         )
-        profile.addWidget(self.consent)
-
-        tester = card(layout)
-        self.route = QCheckBox("Send test to VC")
-        tester.addLayout(row(label("Live tester", "title"), None, self.route))
-        self.text = QLineEdit()
-        self.text.setMaxLength(280)
-        self.text.setPlaceholderText("Type an English sentence to hear it in Russian…")
-        self.test = button("Test Russian in my voice", lambda: self._work("test"), "play", "primary")
-        tester.addLayout(row(self.text, self.test))
-        self.message = label("Tests play in your headphones by default.", "sub", True)
+        profile.addWidget(self.message)
+        self.pitch = self._slider(profile, "Pitch shift", "pitch_shift", -12, 12, unit=" st")
+        self.auto = button("Auto-Match Pitch", lambda: self._work("pitch"))
+        profile.addLayout(
+            row(
+                self.auto,
+                label("Uses your saved dataset or records five seconds of speech.", "sub", True),
+                None,
+            )
+        )
+        self._slider(profile, "Index influence", "index_rate", 0, 100, 100)
+        self._slider(profile, "Consonant protect", "protect", 0, 50, 100)
+        self._slider(profile, "RMS mix", "rms_mix_rate", 0, 100, 100)
+        self._slider(profile, "RMVPE filter radius", "filter_radius", 0, 7)
+        self.phrase = QLineEdit("/ru Привет! Как дела?")
+        self.phrase.setMaxLength(350)
+        self.local = button("Test locally", lambda: self._work("local"), "play")
+        self.send = button(
+            "Test to Discord VC", lambda: self._typed(self.phrase.text()), "mic", "primary"
+        )
         self.cancel = button("Cancel", self._cancel)
-        tester.addLayout(row(self.message, None, self.cancel))
-        layout.addStretch()
+        profile.addLayout(row(self.phrase, self.local, self.send, self.cancel))
+
+        board = card(layout)
+        self.shortcuts = QCheckBox("Enable Alt+1–6")
+        self.shortcuts.setChecked(self.cfg.board_enabled)
+        self.shortcuts.toggled.connect(self._toggle_board)
+        board.addLayout(
+            row(
+                label("Phrase soundboard", "title"),
+                self.shortcuts,
+                None,
+                button("Pre-Render All", lambda: self._render(force=True), "reload"),
+            )
+        )
+        self.board_note = label(
+            "Play routes a cached phrase to VC. Editing a phrase refreshes the cache.", "sub", True
+        )
+        board.addWidget(self.board_note)
+        self.board_ready.connect(self.board_note.setText)
+        for i, pair in enumerate(self.cfg.phrases):
+            name = QLineEdit(pair[0])
+            name.setMaximumWidth(210)
+            phrase = QLineEdit(pair[1])
+            for j, entry in enumerate((name, phrase)):
+                entry.setMaxLength(160)
+                entry.setAccessibleName(f"Slot {i + 1} " + ("Russian" if j else "English"))
+                entry.editingFinished.connect(lambda i=i, j=j, e=entry: self._edit(i, j, e))
+            board.addLayout(
+                row(
+                    label(f"Alt+{i + 1}", "chip"),
+                    name,
+                    phrase,
+                    button("Play", lambda _, i=i: self._play(i), "play"),
+                )
+            )
+
+        recorder = card(layout)
+        self.dataset = data_dir() / "voice_profiles" / "dataset.wav"
+        self.paused, self.finish = Event(), Event()
+        self.record = button("Start", lambda: self._work("record"), "mic", "primary")
+        self.pause = button("Pause", self._pause)
+        self.stop_record = button("Stop", self.finish.set)
+        recorder.addLayout(
+            row(label("RVC dataset recorder", "title"), None, self.record, self.pause, self.stop_record)
+        )
+        self.clock = QProgressBar()
+        self.clock.setRange(0, 4200)
+        self.elapsed = label("0:00 / 7:00", "value")
+        self.clock.setTextVisible(False)
+        recorder.addLayout(row(self.clock, self.elapsed))
+        self.record_note = label(
+            "48 kHz mono  •  Stop saves locally and replaces the previous take. Export to keep a copy.",
+            "sub",
+            True,
+        )
+        recorder.addWidget(self.record_note)
+        self.export = button("Export Clean Dataset WAV", self._export, "export")
+        recorder.addLayout(
+            row(
+                self.export,
+                None,
+                button(
+                    "Open Applio Google Colab ↗",
+                    lambda: QDesktopServices.openUrl(
+                        QUrl(
+                            "https://colab.research.google.com/github/iahispano/applio/blob/main/assets/Applio.ipynb"
+                        )
+                    ),
+                ),
+            )
+        )
+        self.recording = False
+        self.record_progress.connect(self._record_progress)
+        self.pitch_ready.connect(self.pitch.setValue)
+        self.service.percent.connect(self._progress)
+        self.service.timing.connect(self._finished_timing)
+        self.watch = QTimer(self, interval=750)
+        self.watch.timeout.connect(self._profile_status)
+        self.watch.start()
+        if dashboard.interactive:
+            QTimer.singleShot(0, self._startup)
         self.service.hud.connect(dashboard.voice_hud.present)
         self.service.live.connect(self._live)
         self.service.ended.connect(self._ended)
@@ -174,10 +298,6 @@ class Studio(QObject):
         self.percent.setText(f"{value}%")
         self._change("sidetone", value)
 
-    def _speed(self, value):
-        self.speed_label.setText(f"{value:+d}%")
-        self._change("voice_speed", value)
-
     def _change(self, key, value):
         if key == "mic_device":
             if isinstance(value, DeviceSpec):
@@ -186,13 +306,28 @@ class Studio(QObject):
                 self.cfg.mic_device = DeviceSpec(str(value or ""), DEFAULT_HOST_API, "input")
         elif key == "cable_device":
             if isinstance(value, DeviceSpec):
-                self.cfg.cable_device = DeviceSpec(
-                    value.device_name, value.host_api_name, "output"
-                )
+                self.cfg.cable_device = DeviceSpec(value.device_name, value.host_api_name, "output")
             else:
                 self.cfg.cable_device = DeviceSpec(str(value or ""), DEFAULT_HOST_API, "output")
         else:
             setattr(self.cfg, key, value)
+            if self.service.cfg:
+                setattr(self.service.cfg, key, value)
+            if key == "noise_gate":
+                self.service.gate.noise_gate = value
+            if key == "voice_mode":
+                if value == "default_voices":
+                    self.unload()
+                elif self.cfg.preload and (self.voices.folder / "ryan.pth").exists():
+                    self._work("preload")
+                else:
+                    self._status(
+                        "No Ryan RVC .pth loaded — using default Russian voice"
+                        if not (self.voices.folder / "ryan.pth").exists()
+                        else "Ready to preload"
+                    )
+            if key in soundboard.SETTINGS and (self.cache_requested or self.service.board.slots):
+                self.schedule()
         self.dashboard.save_timer.start()
         self._sync()
 
@@ -287,7 +422,6 @@ class Studio(QObject):
     def _live(self, live):
         self.starting = False
         if not live:
-            self.route.setChecked(False)
             self.meter.reset()
         self._sync()
         self.dashboard._sync_controls()
@@ -311,84 +445,324 @@ class Studio(QObject):
             "Disable virtual mic" if live else "Connecting…" if self.starting else "Enable virtual mic"
         )
         self.switch.setEnabled(free or live)
-        self.profile.setText("Profile ready" if self.voices.profile.exists() else "No profile")
-        self.route.setEnabled(live)
+        self.mode.setEnabled(free)
+        self._profile_status()
+        self.importer.setEnabled(free)
+        self.auto.setEnabled(free and (off or self.dataset.exists()))
+        self.local.setEnabled(free)
+        self.send.setEnabled(free)
         self.record.setEnabled(free and off)
-        self.load.setEnabled(free and off)
-        self.script.setEnabled(free)
-        self.play.setEnabled(free and self.voices.sample.exists())
-        self.build.setEnabled(free and off and self.voices.sample.exists())
-        self.test.setEnabled(free)
-        self.test.setText(
-            "Test Russian in my voice" if self.cfg.voice == "clone" else "Test Russian voice"
+        self.export.setEnabled(free and self.dataset.exists())
+        self.pause.setEnabled(self.recording)
+        self.stop_record.setEnabled(self.recording)
+
+    def _profile_status(self):
+        exists = (self.voices.folder / "ryan.pth").is_file()
+        self.profile.setText(self.voices.loaded or ("Ready" if exists else "No profile"))
+        self.preload.setText("Unload" if self.voices.loaded else "Preload")
+        self.preload.setEnabled(exists and self.busy is None and self.cfg.voice_mode == "ryan_rvc")
+
+    def _slider(self, panel, title, key, low, high, scale=1, unit=""):
+        control = slider(low, high, round(getattr(self.cfg, key) * scale))
+        value = label("", "value")
+        value.setFixedWidth(70)
+
+        def show(v):
+            value.setText(
+                "Off"
+                if key == "noise_gate" and v == -65
+                else f"{v / scale:.2f}"
+                if scale != 1
+                else f"{v}{unit}"
+            )
+
+        show(control.value())
+        control.valueChanged.connect(show)
+        control.valueChanged.connect(lambda v: self._change(key, v if scale == 1 else v / scale))
+        field(panel, title, control, value)
+        return control
+
+    def _finished_timing(self, _):
+        self.progress.hide()
+
+    def _progress(self, value):
+        self.progress.setValue(value)
+        self.progress.setVisible(0 < value < 100)
+
+    def bind_keys(self):
+        keys = self.dashboard.hotkeys
+        if not keys:
+            return
+        failed = []
+        bindings = [
+            (110, self.cfg.type_key, self._open_bar),
+            (111, "Ctrl+Shift+C", self._copy),
+            (112, "Ctrl+Shift+R", self._replay),
+        ]
+        bindings.extend(
+            (121 + i, f"Alt+{i + 1}" if self.cfg.board_enabled else "", lambda i=i: self._play(i))
+            for i in range(6)
         )
-        self.cancel.setVisible(not free or live)
+        for identifier, key, callback in bindings:
+            try:
+                if not keys.bind(identifier, key, callback):
+                    failed.append(key)
+            except ValueError:
+                failed.append(key)
+        self.keys_note.setText(
+            "Unavailable shortcuts • " + ", ".join(failed)
+            if failed
+            else "Ctrl+Shift+C   Copy subtitle       Ctrl+Shift+R   Replay last three"
+        )
+
+    def _type_key(self):
+        key = self.type_edit.keySequence().toString() or "F8"
+        self._change("type_key", key)
+        self.type_edit.setKeySequence(QKeySequence(key))
+        self.bind_keys()
+
+    def _entries(self):
+        history = self.dashboard.history
+        n = history.count()
+        if not n:
+            self.dashboard.toast.present("No subtitles yet", False, 1200)
+        return [history.item(i).data(Qt.ItemDataRole.UserRole) for i in range(max(n - 3, 0), n)]
+
+    def _copy(self):
+        rows = self._entries()
+        if rows:
+            last = rows[-1]
+            QApplication.clipboard().setText((last.english + "\n" + last.original).strip())
+            self.dashboard.toast.present("Copied!", True, 1200)
+
+    def _replay(self):
+        rows = self._entries()
+        if not rows:
+            return
+        overlay = self.dashboard.overlay
+        cfg = deepcopy(self.cfg.overlay)
+        cfg.max_lines = 3
+        cfg.fade_seconds = 5
+        overlay.clear()
+        overlay.apply_config(cfg)
+        overlay.show()
+        for entry in rows:
+            overlay.push(entry.english, entry.original)
+        if not hasattr(self, "restore"):
+            self.restore = QTimer(self, singleShot=True, interval=5500)
+            self.restore.timeout.connect(self._restore)
+        self.restore.start()
+
+    def _restore(self):
+        self.dashboard.overlay.apply_config(self.cfg.overlay)
+        self.dashboard.overlay.setVisible(self.cfg.visible)
+
+    def _alert(self, text):
+        self.progress.hide()
+        self.dashboard.toast.present(text[:160], False, 2300)
+
+    def _open_bar(self):
+        if self.service.gate.state == "recording":
+            self._alert("Finish recording first.")
+            return
+        self.service.typing.set()
+        self.bar.present()
+
+    def _typed(self, text):
+        if text.strip():
+            try:
+                self.service.typed(text.strip(), self.cfg)
+            except Exception as exc:
+                self.dashboard.toast.present(str(exc), False, 1800)
+
+    def _play(self, i):
+        try:
+            self.service.play_slot(i, self.cfg)
+        except Exception as exc:
+            self.board_note.setText(str(exc))
+            self.dashboard.toast.present(str(exc), False, 1600)
+
+    def _edit(self, i, j, entry):
+        pair = self.cfg.phrases[i]
+        value = entry.text().strip()
+        if value and value != pair[j]:
+            pair[j] = value
+            self.dashboard.save_timer.start()
+            self.schedule()
+        entry.setText(pair[j])
+
+    def _toggle_board(self, enabled):
+        self._change("board_enabled", enabled)
+        self.bind_keys()
+        if enabled:
+            self.schedule()
+
+    def schedule(self):
+        self.cache_requested = True
+        self.board_stop.set()
+        self.service.board.slots.clear()
+        self.debounce.start()
+
+    def _startup(self):
+        if self.dashboard.closing:
+            return
+        if (
+            not self.cfg.mic_enabled
+            and self.cfg.voice_mode == "ryan_rvc"
+            and self.cfg.preload
+            and (self.voices.folder / "ryan.pth").is_file()
+        ):
+            background(self.voices.warm, deepcopy(self.cfg), self.tasks, self.service.progress)
+        self._render(restore=not self.cfg.board_enabled)
+
+    def _render(self, force=False, restore=False):
+        self.debounce.stop()
+        self.board_stop.set()
+        self.board_stop = stop = Event()
+        cfg = deepcopy(self.cfg)
+        if not restore:
+            self.cache_requested = True
+            self.board_note.setText("Rendering phrases…")
+
+        def render():
+            try:
+                count = self.service.board.render(
+                    cfg,
+                    self.voices,
+                    self.service.names,
+                    stop,
+                    self.service.progress,
+                    force=force,
+                    restore=restore,
+                )
+                msg = f"{count} / 6 ready in RAM  •  Play sends to VC"
+            except Exception as exc:
+                msg = str(exc)
+            if not stop.is_set():
+                self.board_ready.emit(msg)
+                self.service.percent.emit(100)
+
+        background(render)
+
+    def _import(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self.dashboard, "Import trusted Applio export", "", "RVC export (*.pth *.zip)"
+        )
+        if not path:
+            return
+        index = None
+        if path.lower().endswith(".pth"):
+            index, _ = QFileDialog.getOpenFileName(
+                self.dashboard,
+                "Optional index • Cancel to skip",
+                str(Path(path).parent),
+                "FAISS (*.index)",
+            )
+        self._work("import", path, index)
+
+    def unload(self):
+        self.debounce.stop()
+        self.board_stop.set()
+        background(self.voices.unload)
+
+    def _preload(self):
+        self._change("preload", not self.voices.loaded)
+        if self.cfg.preload:
+            self._work("preload")
+        else:
+            self.unload()
+
+    def _pause(self):
+        if self.paused.is_set():
+            self.paused.clear()
+            self.pause.setText("Pause")
+        else:
+            self.paused.set()
+            self.pause.setText("Resume")
+            self.record_note.setText("Paused • Stop saves this take")
+
+    def _record_progress(self, text, ticks):
+        self.clock.setValue(ticks)
+        self.elapsed.setText(f"{ticks // 600}:{ticks // 10 % 60:02d} / 7:00")
+        self.record_note.setText(text)
+
+    def _export(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self.dashboard, "Save cleaned dataset", "Ryan-clean.wav", "WAV (*.wav)"
+        )
+        if path:
+            self._work("export", path)
 
     def _cancel(self):
         if self.busy:
             self.busy.set()
+        self.service.direct.set()
         self.service.gate.cancel()
         self.dashboard.voice_hud.present("")
 
-    def _import(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self.dashboard, "Import your recording", "", "WAV recording (*.wav)"
-        )
-        if path:
-            self._work("import", path)
-
-    def _work(self, action, path=None):
+    def _work(self, action, path=None, index=None):
         if self.busy is not None:
             return
-        text = self.text.text().strip()
-        script = self.script.text().strip()
-        if action == "test":
-            if not text:
-                self.text.setFocus()
-                return
-            if self.route.isChecked():
-                try:
-                    self.service.send_test(text)
-                except Exception as exc:
-                    self._status(str(exc))
-                return
-        stop = self.busy = Event()
+        self.busy = stop = Event()
+        self.recording = action == "record"
+        if self.recording:
+            self.finish.clear()
+            self.paused.clear()
+            self.pause.setText("Pause")
+            self._record_progress("Starting microphone…", 0)
         cfg = deepcopy(self.cfg)
+        phrase = self.phrase.text()
         self._sync()
         self.dashboard._sync_controls()
-        self._status("Preparing…")
+        progress = self.service.progress
 
         def work():
             try:
-                message = "Done"
-                if action in ("record", "import"):
-                    audio = (
-                        router.record(
+                if action == "record":
+                    data = router.record(
+                        cfg.mic_device,
+                        self.record_progress.emit,
+                        stop,
+                        seconds=420,
+                        paused=self.paused,
+                        finish=self.finish,
+                        manager=self.service.manager,
+                    )
+                    dataset.save(self.dataset, data)
+                    message = f"Saved {len(data) / 48000:.1f} seconds to {self.dataset}"
+                elif action == "export":
+                    dataset.save(Path(path), dataset.clean(read_audio(self.dataset)))
+                    message = f"Exported to {path}"
+                elif action == "import":
+                    self.voices.import_profile(path, index, progress, stop)
+                    message = "Imported Ryan Profile"
+                elif action == "preload":
+                    message = self.voices.preload(progress, stop)
+                elif action == "pitch":
+                    if self.dataset.exists():
+                        reference = read_audio(self.dataset)
+                    else:
+                        progress("Speak normally for five seconds", 0)
+                        reference = router.record(
                             cfg.mic_device,
-                            self.service.progress,
+                            lambda _, i: progress("Speak normally", 2 * i),
                             stop,
-                            manager=self.dashboard.audio_manager,
+                            manager=self.service.manager,
                         )
-                        if action == "record"
-                        else read_audio(path)
+                    sample = self.voices.base_voice(
+                        "Привет! Как у тебя дела? Подожди секунду.", cfg, progress, stop
                     )
-                    if not stop.is_set():
-                        save_sample(self.voices.sample, audio, 48000)
-                    message = (
-                        "Imported. Enter the exact words in the recording, then build the profile."
-                        if action == "import"
-                        else "Sample saved. Check the script before building the profile."
+                    shift = profiles.pitch_shift(
+                        profiles.median_pitch(reference), profiles.median_pitch(sample)
                     )
-                elif action == "play":
-                    router.monitor(read_audio(self.voices.sample), stop)
-                elif action == "build":
-                    self.voices.build(script, cfg.offload_tts, self.service.progress, stop)
-                    message = f"Profile built with {self.voices.backend}."
-                elif action == "test":
-                    audio, ru, _ = self.service.translate(cfg, stop, None, text)
-                    message = f"{self.voices.backend}  ·  {ru}"
-                    self.service.status.emit(message)
-                    router.monitor(audio, stop)
+                    self.pitch_ready.emit(shift)
+                    message = f"Pitch matched • {shift:+d} semitones"
+                else:
+                    audio, ru, _ = self.service.translate(cfg, stop, None, phrase)
+                    router.monitor(audio, stop, manager=self.service.manager)
+                    from ryantranslator.voice_mic.language import phonetic
+
+                    message = f"{self.voices.hint or self.voices.backend} • {ru} ({phonetic(ru)})"
             except Exception as exc:
                 message = str(exc) or type(exc).__name__
             self.done.emit("Cancelled" if stop.is_set() else message)
@@ -397,12 +771,24 @@ class Studio(QObject):
 
     def _done(self, message):
         self.busy = None
+        self.progress.hide()
+        if self.recording or message.startswith("Exported"):
+            self.record_note.setText(message)
+        self.recording = False
         if message.startswith("Imported"):
-            self.script.clear()
+            self.mode.setCurrentIndex(self.mode.findData("ryan_rvc"))
+            self._change("voice_mode", "ryan_rvc")
+            self.schedule()
         self._status(message)
         self._sync()
         self.dashboard._sync_controls()
 
     def close(self):
+        self.tasks.set()
+        self.board_stop.set()
+        self.debounce.stop()
+        self.bar.hide()
+        if hasattr(self, "restore"):
+            self.restore.stop()
         self._cancel()
         self.service.close()

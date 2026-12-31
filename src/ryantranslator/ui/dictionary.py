@@ -7,13 +7,22 @@ from .widgets import button, card, label, page, row
 class Dictionary(QObject):
     def __init__(self, stack, dashboard):
         super().__init__(dashboard)
-        self.glossary = dashboard.pool.glossary
+        self.studio = dashboard.studio
+        self.slang = self.glossary = dashboard.pool.glossary
         panel = card(page(stack, False), 1)
         self.count = label("", "chip")
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search in Russian or English")
         self.search.setClearButtonEnabled(True)
-        panel.addLayout(row(label("Slang dictionary", "title"), self.count, None, self.search))
+        panel.addLayout(
+            row(
+                button("Slang", lambda: self._switch(False)),
+                button("Friend names", lambda: self._switch(True)),
+                self.count,
+                None,
+                self.search,
+            )
+        )
         self.table = QTableWidget(0, 2)
         self.table.setHorizontalHeaderLabels(["Russian phrase", "Meaning in English"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -48,15 +57,39 @@ class Dictionary(QObject):
         self.table.itemSelectionChanged.connect(self._select)
         self.search.textChanged.connect(self._filter)
         self.term.textChanged.connect(
-            lambda: self.remove.setEnabled(self.term.text().casefold().strip() in self.glossary.words)
+            lambda: self.remove.setEnabled(
+                self.term.text().casefold().strip() in {k.casefold() for k in self.glossary.words}
+            )
         )
         self.remove.setEnabled(False)
+        self._filter()
+
+    def _switch(self, names):
+        self.glossary = self.studio.service.names if names else self.slang
+        headers = (
+            ["English name", "Russian pronunciation"]
+            if names
+            else ["Russian phrase", "Meaning in English"]
+        )
+        self.table.setHorizontalHeaderLabels(headers)
+        self.term.setPlaceholderText(headers[0])
+        self.meaning.setPlaceholderText(headers[1])
+        self.term.clear()
+        self.meaning.clear()
+        self.search.clear()
+        self.note.setText(
+            "Names apply to outgoing speech and incoming subtitles."
+            if names
+            else "Select a row to edit it."
+        )
         self._filter()
 
     def _filter(self):
         query = self.search.text().casefold().strip()
         rows = sorted(
-            (k, v) for k, v in self.glossary.words.items() if query in k or query in v.casefold()
+            (k, v)
+            for k, v in self.glossary.words.items()
+            if query in k.casefold() or query in v.casefold()
         )
         self.table.clearSelection()
         self.table.setRowCount(len(rows))
@@ -74,8 +107,10 @@ class Dictionary(QObject):
     def _save(self, remove):
         try:
             if not remove and not self.meaning.text().strip():
-                raise ValueError("Enter a meaning in English.")
+                raise ValueError("Complete both fields.")
             self.glossary.edit(self.term.text(), None if remove else self.meaning.text())
+            if self.glossary is not self.slang:
+                self.studio.schedule()
             self.note.setText("Entry deleted." if remove else "Saved. This change is live.")
             self.term.clear()
             self.meaning.clear()

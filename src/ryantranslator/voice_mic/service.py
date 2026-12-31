@@ -22,6 +22,8 @@ from ryantranslator.audio.processor import SpeechProcessor
 from ryantranslator.core.hotkeys import HOLD
 
 from . import router
+from .language import Names, phonetic
+from .soundboard import Board
 from .tts import Voices
 
 _DEFAULT_STREAM = router.stream
@@ -46,6 +48,8 @@ def _monitor(audio, token, volume):
 
 class VoiceService(QObject):
     status = Signal(str)
+    percent = Signal(int)
+    alert = Signal(str)
     live = Signal(bool)
     hud = Signal(str)
     level = Signal(float)
@@ -58,6 +62,11 @@ class VoiceService(QObject):
         self.manager = manager or get_device_manager()
         self.poll_interval = poll_interval
         self.voices = Voices()
+        self.names = getattr(getattr(pool, "glossary", None), "names", None) or Names()
+        self.board = Board()
+        self.typing = Event()
+        self.direct = Event()
+        self.direct_lock = Lock()
         self.gate = router.Gate()
         self.stop = Event()
         self.enabled = False
@@ -79,11 +88,13 @@ class VoiceService(QObject):
         self.active_mic_name = ""
         self.active_cable_name = ""
         self.sidetone = cfg.sidetone
-        self.gate = router.Gate(cfg.mute_processing)
+        self.direct.set()
+        self.gate = router.Gate(cfg.mute_processing, cfg.noise_gate)
         self.stop = Event()
         self.thread = background(self._run)
 
     def disable(self):
+        self.direct.set()
         self.stop.set()
         self.gate.mute_disconnect()
         self.manager.notify_device_change()
@@ -93,13 +104,14 @@ class VoiceService(QObject):
         background(self.voices.close)
 
     def progress(self, text, percent):
+        self.percent.emit(percent)
         self.status.emit(f"{text}  ·  {percent}%" if percent else text)
 
     def _warm(self, cfg, stop):
         try:
             self.pool.acquire(cfg, self.progress, stop)
             self.pool.release(cfg.unload_on_pause and stop.is_set())
-            self.voices.warm(cfg, stop)
+            self.voices.warm(cfg, stop, self.progress)
         except InterruptedError:
             pass
         except Exception as exc:
@@ -218,9 +230,7 @@ class VoiceService(QObject):
                         continue
                     if new_rev == attempt_rev:
                         try:
-                            self.manager.refresh(
-                                reason="reconnect_poll", exclude_stream_id="voice_mic"
-                            )
+                            self.manager.refresh(reason="reconnect_poll", exclude_stream_id="voice_mic")
                         except Exception:
                             pass
                     continue
@@ -261,16 +271,12 @@ class VoiceService(QObject):
                     )
 
                     if reconnected:
-                        label = friendly_device_label(
-                            resolved_mic or preferred_mic or "microphone"
-                        )
+                        label = friendly_device_label(resolved_mic or preferred_mic or "microphone")
                         self.status.emit(
                             f"Mic live • Reconnected to {label} • Hold {cfg.ptt_key} to translate"
                         )
                     else:
-                        self.status.emit(
-                            f"Mic live • Hold {cfg.ptt_key} to translate. Esc cancels."
-                        )
+                        self.status.emit(f"Mic live • Hold {cfg.ptt_key} to translate. Esc cancels.")
 
                     if not warmed:
                         warmed = True
@@ -289,8 +295,8 @@ class VoiceService(QObject):
                         if now >= next_level:
                             self.level.emit(min(1.0, gate.level * 3.5))
                             next_level = now + 0.04
-                        down = key_down(key)
-                        if key_down(27) and gate.state != "idle":
+                        down = not self.typing.is_set() and key_down(key)
+                        if not self.typing.is_set() and key_down(27) and gate.state != "idle":
                             gate.cancel()
                             self.status.emit("Cancelled • mic passthrough restored")
                             self.hud.emit("")
@@ -305,7 +311,9 @@ class VoiceService(QObject):
                                     np.float32
                                 )
                                 background(_monitor, cue, token, 0.06)
-                        elif not down and pressed and (item := gate.release()):
+                        elif down and gate.state == "recording":
+                            gate.deadline = None
+                        elif not down and (item := gate.released(now, cfg.tail_ms)):
                             self.hud.emit("Translating EN → RU…")
                             background(self._send, gate, cfg, *item, "")
                         pressed = down
@@ -314,7 +322,11 @@ class VoiceService(QObject):
                             self.status.emit(f"Mic live • Hold {cfg.ptt_key} to translate")
                         old = gate.state
                 except Exception as exc:
-                    if not self.stop.is_set() and not pause_requested.is_set() and pause_seq == iter_pause_seq:
+                    if (
+                        not self.stop.is_set()
+                        and not pause_requested.is_set()
+                        and pause_seq == iter_pause_seq
+                    ):
                         logging.warning("Voice mic stream interrupted: %s", exc)
                         disconnected = True
                         aborted = True
@@ -324,9 +336,7 @@ class VoiceService(QObject):
                         aborted = True
                     elif pause_requested.is_set() or pause_seq != iter_pause_seq:
                         gate.set_muted(True)
-                    close_stream_safely(
-                        stream, abort=aborted, timeout=1.0, context_manager=stream_cm
-                    )
+                    close_stream_safely(stream, abort=aborted, timeout=1.0, context_manager=stream_cm)
                     active_stream_ref[0] = None
                     active_stream_ref[1] = None
                     paused_ack.set()
@@ -348,9 +358,7 @@ class VoiceService(QObject):
                     except Exception:
                         pass
                     if self.manager.revision == rev:
-                        self.manager.wait_for_refresh(
-                            rev, self.stop, timeout=self.poll_interval
-                        )
+                        self.manager.wait_for_refresh(rev, self.stop, timeout=self.poll_interval)
         except Exception as exc:
             self.status.emit(str(exc) or type(exc).__name__)
         finally:
@@ -367,7 +375,58 @@ class VoiceService(QObject):
             self.live.emit(False)
             if cfg.unload_on_pause:
                 self.pool.unload_idle()
+                background(self.voices.unload)
             self.ended.emit()
+
+    def play_slot(self, i, cfg):
+        samples = self.board.slots.get(i)
+        if samples is None:
+            raise ValueError("Phrase not ready. Pre-render the cache first.")
+        if self.reconnecting:
+            raise ValueError("Waiting for the mic to reconnect.")
+        if self.enabled:
+            token = self.gate.begin_test()
+            if not self.gate.speak(token, samples):
+                self.gate.cancel(token)
+                return
+            if self.sidetone:
+                background(_monitor, samples, token, self.sidetone / 100)
+        else:
+            self._direct(cfg, samples, "")
+        ru = cfg.phrases[i][1]
+        self.status.emit(f"{ru} ({phonetic(ru)})")
+
+    def typed(self, text, cfg):
+        if self.enabled:
+            self.send_test(text)
+        else:
+            self._direct(cfg, None, text)
+
+    def _direct(self, cfg, samples, text):
+        if self.reconnecting or not self.direct_lock.acquire(False):
+            raise ValueError("Voice output busy.")
+        self.direct = token = Event()
+        cfg = deepcopy(cfg)
+
+        def play():
+            try:
+                audio = samples
+                if audio is None:
+                    audio, ru, _ = self.translate(cfg, token, None, text)
+                    self.hud.emit(f"{ru} ({phonetic(ru)})")
+                check_cancelled(token)
+                router.cable_only(audio, token, self.manager, cfg.cable_device)
+            except Exception as exc:
+                if not token.is_set():
+                    self.status.emit(str(exc))
+                    self.alert.emit(str(exc))
+            finally:
+                self.hud.emit("")
+                self.direct_lock.release()
+                if cfg.unload_on_pause and not self.enabled:
+                    self.voices.unload()
+
+        background(play)
 
     def send_test(self, text):
         if not self.enabled or self.reconnecting:
@@ -380,55 +439,87 @@ class VoiceService(QObject):
         try:
             samples, ru, en = self.translate(cfg, token, audio, text)
             if gate.speak(token, samples):
-                self.hud.emit(f"[YOU → RU] {ru} ({en})")
-                self.status.emit(f"{self.voices.backend}  ·  {ru}")
+                self.hud.emit(f"[YOU → RU] {ru} ({phonetic(ru)})")
+                self.status.emit(f"{self.voices.hint or self.voices.backend}  ·  {ru} ({phonetic(ru)})")
                 if self.sidetone:
                     background(_monitor, samples, token, self.sidetone / 100)
         except Exception as exc:
             if not token.is_set():
                 gate.cancel(token)
                 self.status.emit(str(exc) or type(exc).__name__)
+                self.alert.emit(str(exc))
                 self.hud.emit("")
 
     def translate(self, cfg, token, audio, text):
         if audio is not None and (len(audio) < 9600 or np.max(np.abs(audio)) < 0.003):
             raise ValueError("No speech heard. Hold the key for a full phrase.")
+        if audio is None and not text.strip():
+            raise ValueError("Enter a phrase first.")
         t_total = time.perf_counter()
         stt_ms = 0
         target = 0.08
-        engine = self.pool.acquire(cfg, self.progress, token)
-        try:
-            if audio is not None:
-                t_stt = time.perf_counter()
-                target = float(np.sqrt(np.mean(audio**2)))
-                speech = soxr.resample(audio, 48000, 16000)
-                processor = SpeechProcessor()
-                speech = np.concatenate(
-                    [processor.process(speech[i : i + 512]) for i in range(0, len(speech), 512)]
+        if audio is None and text.strip().lower().split(maxsplit=1)[:1] == ["/ru"]:
+            ru = text.strip()[3:].strip()
+            if not ru:
+                raise ValueError("Enter a Russian phrase after /ru.")
+            tr_ms = 0
+        elif audio is None and cfg.translator == "web":
+            from ryantranslator.ai.translator import web_reverse
+
+            start = time.perf_counter()
+            prepared = self.names.replace(text)
+            ru = (
+                prepared
+                if prepared.strip(" !?.,") in self.names.words.values()
+                else web_reverse(prepared, token)
+            )
+            tr_ms = round((time.perf_counter() - start) * 1000)
+        else:
+            engine = self.pool.acquire(cfg, self.progress, token)
+            try:
+                if audio is not None:
+                    t_stt = time.perf_counter()
+                    target = float(np.sqrt(np.mean(audio**2)))
+                    speech = soxr.resample(audio, 48000, 16000)
+                    processor = SpeechProcessor()
+                    speech = np.concatenate(
+                        [processor.process(speech[i : i + 512]) for i in range(0, len(speech), 512)]
+                    )
+                    text, _ = engine.speech.decode(speech, token, mic=True)
+                    stt_ms = round((time.perf_counter() - t_stt) * 1000)
+                if not text.strip():
+                    raise ValueError("No English speech detected.")
+                self.progress("Translating English to Russian", 0)
+                t_tr = time.perf_counter()
+                ru, _ = engine.translator.translate(
+                    self.names.replace(text), "en", True, token, reverse=True
                 )
-                text, _ = engine.speech.decode(speech, token, mic=True)
-                stt_ms = round((time.perf_counter() - t_stt) * 1000)
-            if not text.strip():
-                raise ValueError("No English speech detected.")
-            self.progress("Translating English to Russian", 0)
-            t_tr = time.perf_counter()
-            ru, _ = engine.translator.translate(text, "en", True, token, reverse=True)
-            tr_ms = round((time.perf_counter() - t_tr) * 1000)
-            check_cancelled(token)
-        finally:
-            self.pool.release(cfg.unload_on_pause and not self.enabled)
+                tr_ms = round((time.perf_counter() - t_tr) * 1000)
+                check_cancelled(token)
+            finally:
+                self.pool.release(cfg.unload_on_pause and not self.enabled)
+        ru = self.names.replace(ru)
         self.status.emit(ru)
         t_tts = time.perf_counter()
-        samples = self.voices.synthesize(ru, cfg, self.progress, token, target)
-        tts_ms = round((time.perf_counter() - t_tts) * 1000)
+        samples = self.voices.synthesize(
+            ru, cfg, self.progress, token, target if cfg.normalize_voice else None
+        )
+        rvc_ms = getattr(self.voices, "rvc_ms", 0)
+        tts_ms = max(0, round((time.perf_counter() - t_tts) * 1000) - rvc_ms)
         total_ms = round((time.perf_counter() - t_total) * 1000)
         self.last_timings = {
             "stt_ms": stt_ms,
             "tr_ms": tr_ms,
             "tts_ms": tts_ms,
+            "rvc_ms": rvc_ms,
             "total_ms": total_ms,
         }
-        summary = f"STT: {stt_ms}ms | TR: {tr_ms}ms | TTS: {tts_ms}ms | Total: {total_ms}ms"
+        summary = (
+            f"STT: {stt_ms}ms | TR: {tr_ms}ms | TTS: {tts_ms}ms | RVC: {rvc_ms}ms | Total: {total_ms}ms"
+        )
         logging.info("[timing] Voice PTT: %s | backend=%s", summary, self.voices.backend)
+        self.status.emit(f"{self.voices.backend} • {ru} ({phonetic(ru)})")
+        if getattr(self.voices, "hint", ""):
+            self.alert.emit(self.voices.hint)
         self.timing.emit(summary)
         return samples, ru, text

@@ -320,6 +320,15 @@ def cloud(cfg, chat):
     return response.json()["choices"][0]["message"]["content"]
 
 
+def web_reverse(text, stop):
+    """A typed web reply requires neither a microphone nor local recognition models."""
+    check_cancelled(stop)
+    result = clean(_online(text, "en", stop, target="ru"), True)
+    if not result:
+        raise RuntimeError("Reverse translation unavailable. Check internet or choose Local LLM.")
+    return result
+
+
 class Dialogue:
     def __init__(self, cfg, root, glossary=None):
         self.config = cfg
@@ -333,6 +342,19 @@ class Dialogue:
             self.qwen.prepare()
 
     def translate(self, text, language, final, stop, reverse=False):
+        check_cancelled(stop)
+        names = getattr(self.glossary, "names", None)
+        if names and (reverse or language == "ru"):
+            text = names.replace(text, reverse)
+            if text.strip(" !?.,") in (names.words.values() if reverse else names.words):
+                self.last_engine = "Friend names"
+                return text, True
+        result, offline = self._translate(text, language, final, stop, reverse)
+        return (
+            names.replace(result, reverse) if names and (reverse or language == "ru") else result
+        ), offline
+
+    def _translate(self, text, language, final, stop, reverse):
         check_cancelled(stop)
         mode = self.config.translator
         if not final and language not in ("ru", "en"):
@@ -372,9 +394,7 @@ class Dialogue:
                 raise RuntimeError(self.qwen.status + " • try again when ready")
             if mode == "endpoint" and not self.config.web_fallback:
                 raise RuntimeError("Endpoint unavailable. Check the URL, model name and API key.")
-            result = clean(_online(text, "en", stop, target="ru"), True)
-            if not result:
-                raise RuntimeError("Reverse translation unavailable. Check internet or choose Local LLM.")
+            result = web_reverse(text, stop)
             self.last_engine = "Turbo Slang"
             return result, False
         # Turbo Slang mode (web + slang_glossary.json) with instant local OPUS fallback.

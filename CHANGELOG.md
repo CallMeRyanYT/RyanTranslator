@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.2.0 — Voice Studio and Discord shortcuts
+
+- Choose two online or five offline Russian presets and three delivery styles. Older settings migrate automatically.
+- Import a trained RVC profile with optional index. Preload and tune local conversion, match pitch, record a dataset and export a cleaned WAV.
+- Added F8 typed replies, six cached Alt+number reactions, editable friend pronunciations, outgoing phonetics, Ctrl+Shift+C copy and Ctrl+Shift+R replay.
+- Added a configurable release tail, soft passthrough gate and separate RVC stage timing. Typed and cached speech can use VB-Cable without opening the mic.
+
 ## v2.1.3 — Eliminate Double Voice During Discord Screen Share
 
 - Fixed friends hearing your voice doubled/echoed while screen-sharing with Virtual Mic enabled:
@@ -32,7 +39,7 @@
 - Cut subtitle latency from ~9.4s to **~0.76s** and Voice PTT latency from ~50s to **~0.76s**:
   - Defaulted Whisper STT to `large-v3-turbo` (`int8_float16`, `beam_size=1`, `best_of=1`, `temperature=0.0`, `condition_on_previous_text=False`, `without_timestamps=True`) with tighter 325ms VAD silence / 5s max chunking.
   - Added **Turbo Slang Mode** default translator (persistent HTTP keep-alive + `slang_glossary.json` pre/post-processor with instant OPUS fallback) and upgraded Local LLM mode to fast GPU `Qwen2.5-1.5B-Instruct-Q4_K_M` (`n_ctx=512`, `max_tokens=64`, `n_gpu_layers=-1`).
-  - Switched Voice Mic default to zero-disk in-memory `edge-tts` (`ru-RU-DmitryNeural` / `ru-RU-SvetlanaNeural`, adjustable speed `+10%`, 1.2s timeout) with JIT-warmed 48 kHz Silero `v4_ru` offline fallback (~70ms on CPU, 0 GB VRAM); `Qwen3-TTS` voice cloning stays unloaded unless selected.
+  - Switched Voice Mic default to zero-disk in-memory `edge-tts` (`ru-RU-DmitryNeural` / `ru-RU-SvetlanaNeural`, adjustable speed `+10%`, 1.2s timeout) with JIT-warmed 48 kHz Silero `v4_ru` offline fallback (~70ms on CPU, 0 GB VRAM).
   - Added live per-stage millisecond timing telemetry (`STT`, `LangGate`, `TR`, `TTS`, `Total`) in logs, Dashboard header, and Voice Studio.
 - Added a strict **3-Layer Russian-Only Subtitle Gate** (pre-transcription `detect_language` probability gate, post-STT Cyrillic script ratio gate, and English-echo Levenshtein safety filter) with a **Russian-Only gate** strictness toggle (`Strict Russian-Only` vs `Allow Mixed Runglish`).
 - Added Windows `Setup.exe` installer (Inno Setup 6, zero-UAC per-user install, Start Menu & optional Desktop/Startup integration) and SHA-256 verified in-app auto-updater with one-click Dashboard update banner.
@@ -45,12 +52,12 @@
 - Added F9, tray click, an optional floating switch, separate subtitle and mic controls, and warm idle or unload on pause.
 - Added Russian-only filtering with an independent short-clip language check, a (Russian) label, audio leveling, 352 ms of pre-roll and three Large v3 presets.
 - Added offline Qwen3-4B translation, six turns of context, fast OPUS previews, customizable endpoint support and 235 editable glossary entries.
-- Added Voice Studio with English push-to-translate, a 48 kHz VB-Cable route, cancel and local monitoring, a local Qwen3-TTS profile, Russian Silero and optional Edge voices.
+- Added Voice Studio with English push-to-translate, a 48 kHz VB-Cable route, cancel and local monitoring, Russian Silero and optional Edge voices.
 - Model files, CUDA libraries and the isolated voice runtime download on demand. Existing v1 defaults migrate to the Russian model and local translation. The former small, medium and direct-translation options are retired.
 
 ### Known limitations
 
-Recognition can miss short, simultaneous or code-switched speech. Local translation and voice cloning may take several seconds, especially during startup or with limited VRAM. VB-Cable setup and a Discord input change are required for outgoing calls. A third-party web voice or translation provider can be unavailable.
+Recognition can miss short, simultaneous or code-switched speech. Local translation and speech synthesis may take several seconds, especially during startup or with limited VRAM. VB-Cable setup and a Discord input change are required for outgoing calls. A third-party web voice or translation provider can be unavailable.
 
 ## v1.0.0
 

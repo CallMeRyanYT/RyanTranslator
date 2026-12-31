@@ -1,4 +1,3 @@
-import wave
 from threading import Event
 
 import numpy as np
@@ -63,48 +62,12 @@ def test_missing_cable_never_uses_default_speakers():
         router.choose({"Some other device": 1}, "Missing mic", "mic")
 
 
-def test_voice_fades_gain_resample_and_reference_limits(tmp_path):
+def test_voice_fades_gain_resample_and_limiter():
     x = np.sin(np.arange(24000, dtype=np.float32) * 0.05)
     y = tts.shape(x, 24000, 0.07)
     assert y.dtype == np.float32
     assert len(y) == 48000 and y[0] == y[-1] == 0 and np.max(np.abs(y)) < 1
     assert np.sqrt(np.mean(y[500:-500] ** 2)) == pytest.approx(0.07, abs=0.002)
-    path = tmp_path / "my profile" / "sample.wav"
-    with pytest.raises(ValueError):
-        tts.save_sample(path, x, 24000)
-    tts.save_sample(path, np.tile(x, 10), 24000)
-    with wave.open(str(path)) as w:
-        assert w.getnframes() == 240000 and w.getsampwidth() == 2
-    with pytest.raises(ValueError):
-        tts.save_sample(path, np.zeros(240000), 24000)
-
-
-def test_clone_without_profile_stays_local(monkeypatch, tmp_path):
-    from ryantranslator.config import Config
-
-    monkeypatch.setenv("APPDATA", str(tmp_path))
-    voices = tts.Voices()
-    calls = []
-    monkeypatch.setattr(voices, "_local", lambda action, *args, **kwargs: calls.append(action))
-    monkeypatch.setattr(tts, "read_audio", lambda path: np.ones(4800, np.float32))
-    assert len(voices.synthesize("Привет", Config(voice="clone"), lambda *_: None, Event())) == 4800
-    assert calls == ["silero"]
-
-
-def test_voice_worker_retries_cuda_failure_on_cpu(monkeypatch, tmp_path):
-    monkeypatch.setenv("APPDATA", str(tmp_path))
-    voices = tts.Voices()
-    monkeypatch.setattr(tts.runtime, "prepare", lambda *_: "python")
-    monkeypatch.setattr(tts, "prepare_models", lambda *_: None)
-    jobs = []
-
-    def request(python, payload, stop):
-        jobs.append(payload)
-        return {"ok": "CPU"} if payload.get("cpu") else {"cuda": True, "error": "OutOfMemory"}
-
-    monkeypatch.setattr(voices, "_request", request)
-    voices._local("clone", "Привет", tmp_path / "output.wav", True, lambda *_: None, Event())
-    assert len(jobs) == 2 and jobs[-1]["cpu"] and voices.backend == "CPU"
 
 
 @pytest.mark.parametrize("command", ["esc", "press"])
@@ -171,7 +134,14 @@ def test_monitor_always_writes_float32_to_output_stream():
 
     class _FakeSD:
         def query_hostapis(self):
-            return [{"name": "Windows WASAPI", "devices": [0], "default_input_device": -1, "default_output_device": 0}]
+            return [
+                {
+                    "name": "Windows WASAPI",
+                    "devices": [0],
+                    "default_input_device": -1,
+                    "default_output_device": 0,
+                }
+            ]
 
         def query_devices(self):
             return [{"name": "Headphones", "max_input_channels": 0, "max_output_channels": 2}]
@@ -185,7 +155,11 @@ def test_monitor_always_writes_float32_to_output_stream():
 
     class _FakePA:
         def PyAudio(self):
-            return type("P", (), {"get_loopback_device_info_generator": lambda s: iter([]), "terminate": lambda s: None})()
+            return type(
+                "P",
+                (),
+                {"get_loopback_device_info_generator": lambda s: iter([]), "terminate": lambda s: None},
+            )()
 
     mgr = AudioDeviceManager(reinit_delay=0.0, sd_module=_FakeSD(), pa_module=_FakePA())
     try:
@@ -200,7 +174,9 @@ def test_isolated_duplex_stream_and_ring_buffer_prevent_screenshare_echo():
     from ryantranslator.audio._wasapi import AUDIO_CATEGORY_GAME_CHAT, _FloatRingBuffer
 
     # 1) Ring buffer bounds clock-drift latency without unbounded growth.
-    ring = _FloatRingBuffer(channels=2, capacity_frames=1440, high_water_frames=1080, trim_target_frames=480)
+    ring = _FloatRingBuffer(
+        channels=2, capacity_frames=1440, high_water_frames=1080, trim_target_frames=480
+    )
     empty_chunk, has_audio = ring.read(480)
     assert not has_audio and empty_chunk.shape == (480, 2) and float(np.max(np.abs(empty_chunk))) == 0.0
 

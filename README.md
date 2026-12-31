@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-202028)](LICENSE)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078d4)
 
-**Read Russian voice chat in English and reply in Russian.** RyanTranslator puts animated subtitles over your game. Its independent virtual mic translates your English and speaks with a local voice profile or a stock Russian voice. The default translation runs on your PC without an API key.
+**Read Russian voice chat in English and reply in Russian.** RyanTranslator puts animated subtitles over your game. Its independent virtual mic translates your English and speaks with a local voice profile or a stock Russian voice. Speech recognition runs locally. The default Web translator and Edge voice send text online.
 
 [**Download for Windows**](https://github.com/CallMeRyanYT/RyanTranslator/releases/latest) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/CallMeRyanYT/RyanTranslator/issues)
 
@@ -32,6 +32,10 @@ In **Overlay**, adjust the stack depth, outline, size, colors, background, origi
 
 | Control | Action |
 | --- | --- |
+| F8 (customizable) | Open Type-to-Speak. Enter sends English or direct Russian with `/ru `. Esc dismisses. |
+| Alt+1 through Alt+6 | Play a cached Russian phrase into VC when soundboard shortcuts are enabled |
+| Ctrl+Shift+C | Copy the latest English subtitle and its original text |
+| Ctrl+Shift+R | Replay up to three recent subtitles for five seconds |
 | F9 or left-click the tray icon | Toggle subtitles. A short HUD message confirms the change. |
 | Ctrl+Shift+P | Alternate subtitle toggle |
 | Ctrl+Shift+T | Show or hide captions without stopping recognition |
@@ -48,21 +52,24 @@ Turning subtitles off clears the overlay, stops capture and discards pending rec
 
 1. Install [VB-Cable from VB-Audio](https://vb-audio.com/Cable/) and restart Windows. Keep your headphones as the normal Windows playback device.
 2. Select your real microphone and **CABLE Input** in **Voice Studio**. Match both devices to 48 kHz if Windows reports a format error.
-3. In Discord → Voice & Video, choose **CABLE Output** for input. Turn on **Mic EN → RU** in RyanTranslator. Check the mic level. Idle passthrough now sends your natural voice to the cable. When the mic is off, Discord receives no voice from RyanTranslator. Switch Discord back to the real mic for normal use without the app.
+3. In Discord → Voice & Video, choose **CABLE Output** as input. Try **Test locally** in headphones first. **Test to Discord VC**, Type-to-Speak and the soundboard send speech to the cable even with Virtual Mic off. These actions do not need microphone passthrough.
+4. Enable **Virtual Mic** for live passthrough and push-to-translate. Hold Right Alt for the recording cue, speak English for up to 28 seconds and release. The mic stays muted during recording and, by default, during processing. The adjustable 150 ms release tail catches trailing syllables. The optional soft gate affects idle passthrough only. Use headphones for the local cue and sidetone.
 
-**To build your voice**, leave Virtual Mic off. Click **Record my voice (10 s)** and read the guided line naturally. Alternatively, import 5–15 seconds of your own clean English or Russian speech in WAV format. Play the sample, check the exact words in the script field, then click **Build voice profile**. Rebuild after replacing the sample. Use only a voice you have permission to use.
+### Choose a voice
 
-**To test**, type an English sentence. Playback defaults to your headphones. Selecting **Send test to VC** while the mic is enabled sends it to the cable. A virtual cable is optional for local testing. Wear headphones to keep the cue and monitor out of the physical microphone. Set the local sidetone, normalization, idle voice offload and hold key in Voice Studio. Mouse 4 and Mouse 5 are available.
+- **Default Russian Voices** includes Dmitry (default) and Svetlana through Microsoft Edge. Edge decodes in memory and falls back to CPU Silero after 1.2 seconds or a connection failure. Choose Aidar, Eugene, Baya, Kseniya or Xenia directly to keep synthesis offline. Chill, Normal and Hyped apply −5%, +8% and +18% rates before conversion.
+- **Ryan Profile (RVC)** converts the selected preset with your own trained model. Import a trusted Applio `.zip` or an exported inference `.pth`, then optionally choose a compatible FAISS `.index`. Pitch-guided v1 and v2 exports at 32, 40 and 48 kHz are supported. Training files beginning with G_ or D_ cannot be used. Use only voices you have permission to use. No personal model is bundled.
+- First setup downloads the isolated Python 3.11 and PyTorch runtime, Silero and, for RVC, HuBERT and RMVPE. Allow several GB and wait for the loaded indicator. **Preload** runs a silent warm-up on CUDA fp16 or CPU fp32. **Unload** frees the converter until the next request. Missing or failed profiles fall back to your preset. Auto-Match Pitch compares the saved dataset or five seconds of microphone speech with the preset. Adjust pitch, index influence, consonant protection, RMS mix and pitch smoothing in Voice Studio.
 
-**To talk**, hold the key, wait for the recording cue, then speak a short English phrase. The recording limit is 28 seconds. Release to translate. With default settings Discord hears silence while recording and processing, then Russian speech with short edge fades and volume matching. Disable **Mute while translating** only if you want live mic audio to pass through during processing. Cancel immediately with Esc.
+### Reply without speaking
 
-| Voice | Where it runs | Setup |
-| --- | --- | --- |
-| My voice | Local Qwen3-TTS 0.6B Base, CUDA or CPU | Build a profile. Until then it uses Silero. |
-| Aidar | Local Silero v4, CPU | No profile required |
-| Dmitry or Svetlana | Microsoft Edge online | Sends Russian text to Microsoft. Uses Silero if synthesis fails. |
+Press **F8** and type `Watch your left!` or `/ru Слева!`. Enter sends to the cable. Esc discards the draft. Direct Russian bypasses recognition and translation. For private offline typed Russian use a Silero voice. The Latin line under outgoing speech approximates pronunciation. Edit English names and Cyrillic pronunciations under **Slang & Names → Friend names**.
 
-The optional voice environment installs separately on first local voice use, with managed Python 3.11, PyTorch and qwen-tts. CUDA wheels alone can exceed 3 GB. Qwen3-TTS weights and tokenizer add about 2.5 GB. Allow several minutes for first setup and additional disk space for unpacking. Installed voices warm up when the mic turns on. Cloning can still take several seconds per line. A fast stock voice is useful for short callouts.
+Use **Pre-Render All** to cache the six phrases. Editing a phrase or importing a profile refreshes the cache. Online voices send phrase text to Microsoft during rendering. **Play** and optional **Alt+1–6** use 48 kHz audio already in RAM, with zero synthesis work at keypress. Device startup, buffers and Discord still add playback latency. The live stage timer measures speech processing through PCM generation, excluding key release grace time and device playback.
+
+### Record a training dataset
+
+Turn Virtual Mic off. Choose your microphone and press **Start**. Speak naturally, pause as needed and **Stop** before seven minutes or let recording finish. Stop replaces the local dataset. **Export Clean Dataset WAV** removes long silences over 1.5 seconds, filters below 80 Hz and normalizes peaks to −1 dBFS in a mono 48 kHz PCM16 file. The [Applio notebook](https://colab.research.google.com/github/iahispano/applio/blob/main/assets/Applio.ipynb) opens separately. RyanTranslator never uploads the dataset.
 
 ## Speech and translation
 
@@ -78,13 +85,13 @@ All three presets use the same full beam search. The capture path applies an 80 
 - **Web** sends completed text to Google via deep-translator. Timeouts fall back to local Russian previews. The optional Google fallback for Qwen or a custom endpoint is off by default.
 - **OpenAI-compatible endpoint** accepts an HTTPS base URL ending in `/v1`, or HTTP on localhost. Set your model name and optional session key, or use `RYANTRANSLATOR_API_KEY`. The endpoint receives recognized text, recent dialogue and matched dictionary hints. Confirm the endpoint before entering a key.
 - **Offline OPUS** is a smaller Russian-to-English option. Pick another translator for the outgoing mic.
-- **Dictionary** lets you search and edit 235 built-in phrases or save custom jokes live. Other audio and AI settings apply after switching off and restarting the affected feature. Select **Auto-detect** for additional languages. **Hide English speech** defaults to on.
+- **Slang & Names** lets you search and edit 235 built-in phrases or save custom jokes live. Other audio and AI settings apply after switching off and restarting the affected feature. Select **Auto-detect** for additional languages. **Hide English speech** defaults to on.
 
 ## Local data
 
-Settings, downloaded models, optional voice libraries, dictionary edits and rotating diagnostics live under `%APPDATA%\RyanTranslator`. The app checks GitHub for updates. Default recognition and translation keep call audio and transcripts local. Web, remote endpoint and Edge modes transmit text to the selected service. Tell participants how their speech is processed.
+Settings, downloaded models, optional voice libraries, dictionary edits and rotating diagnostics live under `%APPDATA%\RyanTranslator`. The app checks GitHub for updates. Recognition runs locally. Web, remote endpoint and Edge modes transmit text to the selected service. Tell participants how their speech is processed.
 
-Call audio stays in memory. Voice enrollment saves `voice_profiles\reference.wav` and a private `qwen3-0.6b.pt` prompt that includes the reference text. Treat both as sensitive. Quit the app and remove that folder to erase the profile. Generated playback uses temporary audio files. Configuration never saves the endpoint key. Turning the app off does not uninstall VB-Cable.
+Live speech stays in memory. Explicit recordings live in `voice_profiles\dataset.wav`, imports in `voice_profiles\ryan_profile`, and rendered WAVs in `soundboard_cache`. Treat these as private. Older profile files are left untouched. Configuration never saves the endpoint key. Turning the app off does not uninstall VB-Cable.
 
 ## Run from source
 

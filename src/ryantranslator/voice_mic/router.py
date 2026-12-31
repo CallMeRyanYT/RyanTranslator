@@ -64,15 +64,16 @@ def choose(inputs, name, label):
     matched = match_device(candidates, name)
     if matched is not None:
         return matched.index
-    raise DeviceDisconnectedError(
-        name, label, f"{label} disconnected. Select a device in Voice Studio."
-    )
+    raise DeviceDisconnectedError(name, label, f"{label} disconnected. Select a device in Voice Studio.")
 
 
 class Gate:
     """Each request owns a cancellation token. Old jobs cannot revive a cancelled utterance."""
 
-    def __init__(self, mute_processing=True):
+    def __init__(self, mute_processing=True, noise_gate=-65):
+        self.noise_gate = noise_gate
+        self.gain = 1.0
+        self.deadline = None
         self.mute_processing = mute_processing
         self.state = "idle"
         self.recorded = np.empty(LIMIT, dtype=np.float32)
@@ -105,8 +106,18 @@ class Gate:
                 return None
             self.token = Event()
             self.size = 0
+            self.deadline = None
             self.state = "recording"
             return self.token
+
+    def released(self, now, tail_ms):
+        if self.state != "recording":
+            return None
+        if self.deadline is None:
+            self.deadline = now + tail_ms / 1000
+        if now >= self.deadline:
+            return self.release()
+        return None
 
     def release(self):
         with self.lock:
@@ -159,7 +170,18 @@ class Gate:
                 return
             self.level = float(np.max(np.abs(mic)))
             if self.state == "idle" or (self.state == "processing" and not self.mute_processing):
-                outdata[:] = mic[:, None]
+                if self.noise_gate <= -65:
+                    outdata[:] = mic[:, None]
+                else:
+                    level = float(np.sqrt(np.mean(mic**2)))
+                    desired = min(1.0, (level / 10 ** (self.noise_gate / 20)) ** 2)
+                    end = (
+                        desired
+                        if desired > self.gain
+                        else self.gain + (desired - self.gain) * min(1, frames / 4800)
+                    )
+                    outdata[:] = (mic * np.linspace(self.gain, end, frames, dtype=np.float32))[:, None]
+                    self.gain = end
             elif self.state == "recording":
                 n = min(frames, LIMIT - self.size)
                 self.recorded[self.size : self.size + n] = mic[:n]
@@ -447,7 +469,14 @@ def stream(gate, cfg, *, manager: AudioDeviceManager | None = None):
 
 
 def monitor(audio, token, volume=1, *, manager: AudioDeviceManager | None = None):
-    """Never point the local monitor or the start cue at the virtual cable."""
+    return _play(audio, token, volume, manager, None)
+
+
+def cable_only(audio, token, manager, spec):
+    return _play(audio, token, 1, manager, spec)
+
+
+def _play(audio, token, volume, manager, cable):
     mgr = manager or get_device_manager()
     sd = mgr._sounddevice()
     stream_id = f"voice_monitor:{uuid4().hex[:8]}"
@@ -463,7 +492,13 @@ def monitor(audio, token, volume=1, *, manager: AudioDeviceManager | None = None
     controller = StreamController(stream_id, "sounddevice", _pause, lambda _: None)
     with mgr.lock:
         snap = mgr.snapshot()
-        monitor_dev = snap.monitor_output
+        monitor_dev = (
+            snap.monitor_output
+            if cable is None
+            else _resolve_device_from_cfg(mgr, cable, role="VB-Cable")
+        )
+        if cable is not None and not is_cable(monitor_dev.name):
+            raise ValueError("Select a VB-Cable input.")
         output = monitor_dev.index if monitor_dev is not None else None
         if output is None:
             raise ValueError("Set the Windows default playback device to your headphones.")
@@ -495,6 +530,8 @@ def monitor(audio, token, volume=1, *, manager: AudioDeviceManager | None = None
         done.clear()
 
     with mgr.lock:
+        if cable is not None and not is_cable(sd.query_devices(output)["name"]):
+            raise ValueError("VB-Cable disconnected.")
         sink = sd.OutputStream(
             device=output,
             channels=1,
@@ -526,7 +563,16 @@ def monitor(audio, token, volume=1, *, manager: AudioDeviceManager | None = None
         mgr.unregister_stream(stream_id)
 
 
-def record(mic_name, progress, stop, *, manager: AudioDeviceManager | None = None):
+def record(
+    mic_name,
+    progress,
+    stop,
+    *,
+    seconds=5,
+    paused=None,
+    finish=None,
+    manager: AudioDeviceManager | None = None,
+):
     from ryantranslator.ai.models import check_cancelled
 
     mgr = manager or get_device_manager()
@@ -560,15 +606,25 @@ def record(mic_name, progress, stop, *, manager: AudioDeviceManager | None = Non
         mgr.register_stream(controller)
         source.start()
 
-    audio = np.empty(10 * RATE, dtype=np.float32)
+    audio = np.empty(seconds * RATE, dtype=np.float32)
     aborted = False
     try:
-        for i in range(100):
+        i = 0
+        while i < seconds * 10:
             check_cancelled(stop)
-            if i % 10 == 0:
-                progress(f"Recording • {10 - i // 10} s left", i)
-            audio[i * 4800 : i * 4800 + 4800] = source.read(4800)[0][:, 0]
-        return audio
+            if finish and finish.is_set():
+                break
+            chunk = source.read(4800)[0][:, 0]
+            if paused and paused.is_set():
+                continue
+            audio[i * 4800 : (i + 1) * 4800] = chunk
+            i += 1
+            if np.max(np.abs(chunk)) >= 0.99:
+                progress("Clipping • lower mic gain", i)
+            elif i % 10 == 0:
+                progress("Recording", i)
+        check_cancelled(stop)
+        return audio[: i * 4800]
     except Exception:
         aborted = True
         raise

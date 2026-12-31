@@ -1,27 +1,25 @@
-"""Ultra-fast Russian TTS: zero-disk in-memory edge-tts + 48 kHz Silero fallback + optional clone."""
+"""Russian preset synthesis with optional local RVC conversion."""
 
 import asyncio
 import base64
 import hashlib
 import io
 import json
-import logging
 import queue
 import socket
 import subprocess
-import tempfile
 import time
-import wave
 from pathlib import Path
-from threading import Lock, Thread
+from threading import RLock, Thread
 
 import numpy as np
 import soxr
 
+from ryantranslator.ai import memory
 from ryantranslator.ai.models import check_cancelled, prepare_models
 from ryantranslator.config import data_dir
 
-from . import runtime
+from . import profiles, runtime
 
 SILERO = "https://models.silero.ai/models/tts/ru/v4_ru.pt"
 SILERO_HASH = "896ab96347d5bd781ab97959d4fd6885620e5aab52405d3445626eb7c1414b00"
@@ -64,19 +62,6 @@ def _format_rate(speed: int | str | None) -> str:
     return f"{value:+d}%"
 
 
-def save_sample(path, samples, rate):
-    if not 5 <= len(samples) / rate <= 15:
-        raise ValueError("Choose 5–15 seconds of clear speech.")
-    if not np.isfinite(samples).all() or np.sqrt(np.mean(samples**2)) < 0.001:
-        raise ValueError("The recording is silent. Check the mic and try again.")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    with wave.open(str(temp), "wb") as f:
-        f.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-        f.writeframes((samples.clip(-1, 1) * 32767).astype("<i2").tobytes())
-    temp.replace(path)
-
-
 def shape(audio, rate, target=None):
     audio = np.asarray(audio, dtype=np.float32)
     if not len(audio) or not np.isfinite(audio).all():
@@ -87,7 +72,7 @@ def shape(audio, rate, target=None):
         rms = float(np.sqrt(np.mean(audio**2)))
         gain = float(np.clip(target, 0.012, 0.24)) / max(rms, 0.0001)
         audio = audio * np.float32(min(gain, 0.98 / max(float(np.max(np.abs(audio))), 0.0001)))
-    result = np.clip(audio, np.float32(-1), np.float32(1)).astype(np.float32, copy=False)
+    result = np.tanh(audio).astype(np.float32)
     fade = np.linspace(0, 1, min(len(result) // 2, 480), dtype=np.float32)
     if len(fade):
         result[: len(fade)] *= fade
@@ -107,6 +92,7 @@ async def _edge_stream_bytes(text: str, voice_id: str, rate: str, stop) -> bytes
             text,
             voice_id,
             rate=rate,
+            pitch={"-5%": "-3Hz", "+18%": "+5Hz"}.get(rate, "+0Hz"),
             connector=connector,
             connect_timeout=1,
             receive_timeout=2,
@@ -124,15 +110,18 @@ async def _edge_stream_bytes(text: str, voice_id: str, rate: str, stop) -> bytes
 class Voices:
     def __init__(self):
         self.models = data_dir() / "models"
-        self.sample = data_dir() / "voice_profiles" / "reference.wav"
-        self.profile = self.sample.with_name("qwen3-0.6b.pt")
-        self.lock = Lock()
+        self.folder = data_dir() / "voice_profiles" / "ryan_profile"
+        self.lock = RLock()
+        self.python = None
+        self.loaded = self.hint = ""
+        self.rvc_ms = 0
         self.process = None
         self.backend = ""
         self._silero_verified = False
         self._edge_retry_at = 0.0
 
     def _shutdown(self):
+        self.loaded = ""
         p = self.process
         self.process = None
         if p:
@@ -172,8 +161,12 @@ class Voices:
                     continue
             response.put({"error": "Voice process exited", "cuda": True})
 
-        p.stdin.write(json.dumps(payload) + "\n")
-        p.stdin.flush()
+        try:
+            p.stdin.write(json.dumps(payload) + "\n")
+            p.stdin.flush()
+        except OSError:
+            self._shutdown()
+            raise
         Thread(target=read, daemon=True, name="synth-reply").start()
         deadline = time.monotonic() + 600
         try:
@@ -188,50 +181,95 @@ class Voices:
             self._shutdown()
             raise
 
-    def _local(self, action, text, path, offload, progress, stop, *, inline=False, speaker="aidar"):
-        python = runtime.prepare(progress, stop)
-        self.models.mkdir(parents=True, exist_ok=True)
-        if action in ("silero", "warm-silero"):
-            weights = self.models / "silero-v4-ru.pt"
-            if not self._silero_verified:
-                if not weights.exists() or hashlib.sha256(weights.read_bytes()).hexdigest() != SILERO_HASH:
-                    progress("Downloading the offline Russian voice", 5)
-                    temp = weights.with_suffix(".part")
-                    temp.write_bytes(runtime.verified_download(SILERO, SILERO_HASH, stop))
-                    temp.replace(weights)
-                self._silero_verified = True
-        else:
-            prepare_models(self.models, "qwen3-tts", True, progress, stop)
-        check_cancelled(stop)
-        if not action.startswith("warm-"):
-            progress(
-                "Extracting your voice prompt" if action == "build" else "Synthesizing Russian speech",
-                97,
-            )
-        payload = dict(
-            models=str(self.models),
-            action=action,
-            text=text,
-            output=str(path) if path is not None else "",
-            profile=str(self.profile),
-            sample=str(self.sample),
-            offload=offload,
-            inline=inline,
-            speaker=speaker,
-        )
-        result = self._request(python, payload, stop)
+    def _call(self, action, progress, stop, **params):
+        self.python = self.python or runtime.prepare(progress, stop)
+        if action in ("load", "validate"):
+            runtime.prepare_rvc(self.python, progress, stop)
+        result = self._request(self.python, dict(action=action, models=str(self.models), **params), stop)
         if result.get("cuda"):
             self._shutdown()
-            progress("Retrying voice synthesis on CPU", 97)
-            result = self._request(python, dict(payload, cpu=True), stop)
         if "error" in result:
-            self._shutdown()
-            raise RuntimeError(f"Voice engine failed ({result['error']})")
-        self.backend = result["ok"]
-        if inline and "pcm16_b64" in result:
-            raw = base64.b64decode(result["pcm16_b64"])
-            return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32767.0
-        return None
+            raise RuntimeError(result["error"])
+        if "pcm" in result:
+            return np.frombuffer(base64.b64decode(result["pcm"]), dtype="<f4").copy()
+        return result["ok"]
+
+    def _local(self, action, text, progress, stop, speaker="aidar"):
+        if not self._silero_verified:
+            self.models.mkdir(parents=True, exist_ok=True)
+            weights = self.models / "silero-v4-ru.pt"
+            if not weights.exists() or hashlib.sha256(weights.read_bytes()).hexdigest() != SILERO_HASH:
+                progress("Downloading offline Russian voices", 5)
+                temp = weights.with_suffix(".part")
+                temp.write_bytes(runtime.verified_download(SILERO, SILERO_HASH, stop))
+                temp.replace(weights)
+            self._silero_verified = True
+        return self._call(action, progress, stop, speaker=speaker, text=text)
+
+    def import_profile(self, path, index, progress, stop):
+        with self.lock:
+            profiles.install(
+                path, index, self.folder, lambda p: self._call("validate", progress, stop, path=str(p))
+            )
+            self.unload()
+
+    def unload(self):
+        from threading import Event
+
+        with self.lock, memory.allocation:
+            if self.loaded:
+                try:
+                    self._call("unload", None, Event())
+                except Exception:
+                    self._shutdown()
+                self.loaded = ""
+
+    def preload(self, progress, stop, cpu=False):
+        with self.lock:
+            if not self.loaded and not (self.folder / "ryan.pth").is_file():
+                raise ValueError("No Ryan RVC .pth loaded")
+            if self.process and self.process.poll() is not None:
+                self._shutdown()
+            if not self.loaded:
+                prepare_models(self.models, "rvc_base", True, progress, stop)
+                progress("Warming up Ryan Profile", 97)
+                with memory.allocation:
+                    try:
+                        self.loaded = self._call(
+                            "load",
+                            progress,
+                            stop,
+                            folder=str(self.folder),
+                            base=str(self.models / "rvc_base"),
+                            cpu=cpu,
+                        )
+                        progress(self.loaded, 100)
+                    except Exception:
+                        self._shutdown()
+                        raise
+            return self.loaded
+
+    def convert(self, audio, cfg, progress, stop):
+        self.preload(progress, stop)
+        params = {
+            k: getattr(cfg, k)
+            for k in (
+                "pitch_shift",
+                "protect",
+                "filter_radius",
+                "index_rate",
+                "rms_mix_rate",
+                "f0_method",
+            )
+        }
+        with memory.allocation:
+            return self._call(
+                "convert",
+                progress,
+                stop,
+                pcm=base64.b64encode(audio.astype("<f4")).decode("ascii"),
+                **params,
+            )
 
     def _edge_synthesize(self, text: str, voice_key: str, speed, stop) -> np.ndarray:
         voice_id = VOICES[voice_key]
@@ -243,89 +281,84 @@ class Voices:
         self.backend = voice_id
         return decode_mp3_bytes(raw_mp3, rate=48000)
 
-    def warm(self, cfg, stop):
-        """Warm fast CPU Silero fallback when already installed. Never load Qwen3-TTS unless chosen."""
-        if not (data_dir() / "voice-runtime" / ".qwen-0.1.1-ready").exists():
-            return
-        if cfg.voice == "clone" and self.profile.exists():
-            from ryantranslator.ai.models import SNAPSHOTS
-
-            if not all((self.models / "qwen3-tts" / f).exists() for f in SNAPSHOTS["qwen3-tts"].files):
-                return
-            name = "clone"
-        elif (self.models / "silero-v4-ru.pt").exists():
-            # Pre-warm Silero on CPU (0 GB VRAM) so offline/timeout fallback takes ~75ms.
-            name = "silero"
-        else:
-            return
+    def warm(self, cfg, stop, progress=lambda *_: None):
         with self.lock:
-            self._local("warm-" + name, "", None, cfg.offload_tts, lambda *_: None, stop)
+            if cfg.voice_mode != "ryan_rvc":
+                self.unload()
+            try:
+                self._local("warm-silero", "", progress, stop)
+                progress("Offline voices ready", 100)
+                if cfg.voice_mode == "ryan_rvc" and cfg.preload:
+                    self.preload(progress, stop)
+            except Exception as exc:
+                check_cancelled(stop)
+                progress(str(exc), 100)
 
-    def build(self, text, offload, progress, stop):
-        if not text.strip() or not self.sample.is_file():
-            raise ValueError("Record or import a sample and enter its exact words.")
+    def base_voice(self, text, cfg, progress, stop):
         with self.lock:
-            self._local("build", text, None, offload, progress, stop)
+            speed = {"Chill": -5, "Normal": 8, "Hyped": 18}[cfg.delivery]
+            speaker = cfg.voice
+            if speaker in VOICES:
+                if time.monotonic() >= self._edge_retry_at:
+                    try:
+                        return self._edge_synthesize(text, speaker, speed, stop)
+                    except Exception:
+                        check_cancelled(stop)
+                        self._edge_retry_at = time.monotonic() + EDGE_BACKOFF
+                speaker = "aidar" if speaker == "dmitry" else "xenia"
+                progress("Using offline Silero", 96)
+            audio = self._local("silero", text, progress, stop, speaker=speaker)
+            self.backend = "Silero • " + speaker
+            return delivery(audio, speed)
 
     def synthesize(self, text, cfg, progress, stop, target=0.08):
         with self.lock:
-            check_cancelled(stop)
-            voice = cfg.voice
-            if voice == "clone" and not self.profile.is_file():
-                progress("No profile yet • using offline Silero", 0)
-                voice = "silero"
-
-            norm_target = target if cfg.normalize_voice else None
-            speaker = "xenia" if voice == "svetlana" else "aidar"
-
-            if voice in VOICES and time.monotonic() >= self._edge_retry_at:
+            self.hint = ""
+            self.rvc_ms = 0
+            audio = self.base_voice(text, cfg, progress, stop)
+            if cfg.voice_mode == "ryan_rvc":
+                started = time.perf_counter()
                 try:
-                    samples = self._edge_synthesize(
-                        text, voice, getattr(cfg, "voice_speed", 10), stop
-                    )
-                    return shape(samples, 48000, norm_target)
-                except InterruptedError:
-                    raise
+                    converted = self.convert(audio, cfg, progress, stop)
+                    if not len(converted) or not np.isfinite(converted).all():
+                        raise ValueError("Invalid RVC output")
+                    audio = converted
+                    self.backend += " → " + self.loaded
                 except Exception as exc:
-                    logging.warning("Edge voice unavailable (%s); falling back to Silero", type(exc).__name__)
-                    self._edge_retry_at = time.monotonic() + EDGE_BACKOFF
-                    voice = "silero"
-            elif voice in VOICES:
-                voice = "silero"
-
-            if voice == "silero":
-                with tempfile.TemporaryDirectory() as temp:
-                    path = Path(temp) / "voice.wav"
-                    inline_audio = self._local(
-                        "silero",
-                        text,
-                        path,
-                        True,
-                        progress,
-                        stop,
-                        inline=True,
-                        speaker=speaker,
-                    )
                     check_cancelled(stop)
-                    if inline_audio is not None:
-                        return shape(inline_audio, 48000, norm_target)
-                    return shape(read_audio(path), 48000, norm_target)
+                    self.unload()
+                    self.hint = f"{str(exc)[:100]} — using default Russian voice"
+                    progress(self.hint, 100)
+                self.rvc_ms = round((time.perf_counter() - started) * 1000)
+            else:
+                self.unload()
+            return shape(audio, 48000, target)
 
-            with tempfile.TemporaryDirectory() as temp:
-                path = Path(temp) / "voice.wav"
-                try:
-                    self._local(voice, text, path, cfg.offload_tts, progress, stop, speaker=speaker)
-                except InterruptedError:
-                    raise
-                except (RuntimeError, OSError) as exc:
-                    if voice != "clone":
-                        raise
-                    logging.warning("Clone unavailable: %s", type(exc).__name__)
-                    progress("Cloning unavailable • switching to Silero", 0)
-                    inline_audio = self._local(
-                        "silero", text, path, True, progress, stop, inline=True, speaker=speaker
-                    )
-                    if inline_audio is not None:
-                        return shape(inline_audio, 48000, norm_target)
-                check_cancelled(stop)
-                return shape(read_audio(path), 48000, norm_target)
+
+def delivery(audio, speed):
+    """Apply tempo independently of pitch to the offline PCM stream."""
+    from fractions import Fraction
+
+    import av
+
+    pitch = {-5: 0.975, 8: 1, 18: 1.04}[speed]
+    frame = av.AudioFrame.from_ndarray(audio.reshape(1, -1), format="flt", layout="mono")
+    frame.sample_rate = 48000
+    frame.time_base = Fraction(1, 48000)
+    graph = av.filter.Graph()
+    graph.link_nodes(
+        graph.add_abuffer(sample_rate=48000, format="flt", layout="mono", time_base=frame.time_base),
+        graph.add("asetrate", str(round(48000 * pitch))),
+        graph.add("aresample", "48000"),
+        graph.add("atempo", str((1 + speed / 100) / pitch)),
+        graph.add("abuffersink"),
+    )
+    graph.configure()
+    graph.push(frame)
+    graph.push(None)
+    chunks = []
+    try:
+        while True:
+            chunks.append(graph.pull().to_ndarray().ravel())
+    except av.error.EOFError:
+        return np.concatenate(chunks) if chunks else audio

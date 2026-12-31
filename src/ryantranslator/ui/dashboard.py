@@ -112,6 +112,7 @@ class Dashboard(QMainWindow):
                     "Registered" if ord(key) in self.hotkeys.bound else "In use by another app"
                 )
             self.bind_master()
+            self.studio.bind_keys()
             self.pill.setVisible(cfg.show_pill)
             self.overlay.setVisible(cfg.visible)
             self.hotplug = AudioHotplugMonitor(self.audio_manager, app=QApplication.instance())
@@ -253,7 +254,10 @@ class Dashboard(QMainWindow):
         self.cfg.unload_on_pause = value
         if self.session:
             self.session.config.unload_on_pause = value
+        if self.studio.service.cfg:
+            self.studio.service.cfg.unload_on_pause = value
         if value and not self.session and not self.studio.service.enabled:
+            self.studio.unload()
             self.pool.unload_idle()
         self.save_timer.start()
 
@@ -293,7 +297,7 @@ class Dashboard(QMainWindow):
                 ("Overlay", "overlay"),
                 ("Shortcuts", "keys"),
                 ("Voice Studio", "mic"),
-                ("Dictionary", "text"),
+                ("Slang && Names", "text"),
             ]
         ):
             tab = button(title, lambda checked, i=i: self._navigate(i), symbol, "tab")
@@ -583,6 +587,8 @@ class Dashboard(QMainWindow):
         if enabled:
             self.pending_start = False
             job.cancel()
+            if self.cfg.unload_on_pause:
+                self.studio.unload()
             self.state.setText("Off")
             self.overlay.clear()
             self.overlay.set_status("idle")
@@ -706,9 +712,7 @@ class Dashboard(QMainWindow):
                 self.untranslated.add(key)
         if key == self.latest_id:
             total = result.total_ms or (result.stt_ms + result.tr_ms)
-            self.latency.setText(
-                f"STT: {result.stt_ms}ms | TR: {result.tr_ms}ms | Total: {total}ms"
-            )
+            self.latency.setText(f"STT: {result.stt_ms}ms | TR: {result.tr_ms}ms | Total: {total}ms")
 
     @Slot(str)
     def _failed(self, message):

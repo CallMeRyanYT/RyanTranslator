@@ -35,6 +35,17 @@ class OverlayConfig:
     live_drafts: bool = False
 
 
+PHRASES = [
+    ["Hold on a sec", "Подожди секунду"],
+    ["Behind you!", "Сзади тебя!"],
+    ["No way, seriously?!", "Да ладно, серьёзно?!"],
+    ["Say that again", "Повтори, я не понял"],
+    ["Let's go!", "Погнали!"],
+    ["Forget it", "Забей, пофиг"],
+]
+PRESETS = {"dmitry", "svetlana", "aidar", "eugene", "baya", "kseniya", "xenia"}
+
+
 @dataclass
 class Config:
     mode: str = "system"
@@ -56,19 +67,27 @@ class Config:
     endpoint: str = "http://127.0.0.1:11434/v1"
     endpoint_model: str = "qwen3:4b"
     ptt_key: str = "Right Alt"
-    mic_device: DeviceSpec = field(
-        default_factory=lambda: DeviceSpec("", DEFAULT_HOST_API, "input")
-    )
-    cable_device: DeviceSpec = field(
-        default_factory=lambda: DeviceSpec("", DEFAULT_HOST_API, "output")
-    )
+    mic_device: DeviceSpec = field(default_factory=lambda: DeviceSpec("", DEFAULT_HOST_API, "input"))
+    cable_device: DeviceSpec = field(default_factory=lambda: DeviceSpec("", DEFAULT_HOST_API, "output"))
     mic_enabled: bool = False
     sidetone: int = 0
     normalize_voice: bool = True
     mute_processing: bool = True
-    offload_tts: bool = True
     voice: str = "dmitry"
-    voice_speed: int = 10
+    voice_mode: str = "default_voices"
+    delivery: str = "Normal"
+    pitch_shift: int = 0
+    index_rate: float = 0.65
+    protect: float = 0.33
+    filter_radius: int = 3
+    rms_mix_rate: float = 0.25
+    f0_method: str = "rmvpe"
+    preload: bool = True
+    type_key: str = "F8"
+    board_enabled: bool = False
+    phrases: list = field(default_factory=lambda: [p.copy() for p in PHRASES])
+    tail_ms: int = 150
+    noise_gate: int = -65
     source: str = "ru"
     strictness: str = "strict"
     hide_english: bool = True
@@ -119,8 +138,6 @@ class Config:
                     raw.pop("preset", None)
                 if raw.get("translator") == "local":
                     raw.pop("translator", None)
-                if raw.get("voice") == "clone":
-                    raw.pop("voice", None)
                 if raw.get("silence_ms") == 450:
                     raw.pop("silence_ms", None)
                 if isinstance(raw.get("overlay"), dict):
@@ -132,6 +149,23 @@ class Config:
                     raw["overlay"] = overlay
             if migrated_from < 5:
                 raw["settings_version"] = 5
+            if raw.get("voice") == "silero":
+                raw["voice"] = "aidar"
+            if any(
+                k in raw and str(raw[k]) not in opts
+                for k, opts in (
+                    ("voice", PRESETS),
+                    ("voice_mode", {"default_voices", "ryan_rvc"}),
+                    ("voice_engine", {"default_voices", "ryan_rvc"}),
+                )
+            ):
+                profile = data_dir() / "voice_profiles/ryan_profile/ryan.pth"
+                raw["voice_mode"] = (
+                    "ryan_rvc"
+                    if profile.is_file() and (profile.parent / "validated").exists()
+                    else "default_voices"
+                )
+                raw["voice"] = "dmitry"
             _restore(cfg, raw)
             if isinstance(raw.get("overlay"), dict):
                 _restore(cfg.overlay, raw["overlay"])
@@ -175,7 +209,10 @@ _CHOICES = {
     "mode": {"system", "process"},
     "preset": {"large-v3-turbo", "large-v3", "large-v3-russian"},
     "translator": {"local", "web", "offline", "endpoint"},
-    "voice": {"clone", "dmitry", "svetlana", "silero"},
+    "voice": PRESETS,
+    "voice_mode": {"ryan_rvc", "default_voices"},
+    "delivery": {"Chill", "Normal", "Hyped"},
+    "f0_method": {"rmvpe"},
     "source": {"ru", "auto"},
     "strictness": {"strict", "mixed"},
 }
@@ -184,7 +221,13 @@ _LIMITS = {
     "y": (-100000, 100000),
     "width": (300, 32000),
     "sidetone": (0, 70),
-    "voice_speed": (-20, 40),
+    "pitch_shift": (-12, 12),
+    "index_rate": (0, 1),
+    "protect": (0, 0.5),
+    "filter_radius": (0, 7),
+    "rms_mix_rate": (0, 1),
+    "tail_ms": (0, 300),
+    "noise_gate": (-65, -15),
     "pill_x": (-100000, 100000),
     "pill_y": (-100000, 100000),
     "process_id": (1, 2**32 - 1),
@@ -218,11 +261,27 @@ def _restore(obj, data: dict) -> None:
         if key in _NESTED_KEYS:
             continue
         value = data.get(key)
-        if key in _LIMITS:
+        if key == "phrases":
+            if not (
+                isinstance(value, list)
+                and len(value) == 6
+                and all(
+                    isinstance(pair, list)
+                    and len(pair) == 2
+                    and all(isinstance(s, str) and 0 < len(s.strip()) <= 160 for s in pair)
+                    for pair in value
+                )
+            ):
+                continue
+        elif key in _LIMITS:
             low, high = _LIMITS[key]
             if type(value) not in (int, float) or not low <= value <= high:
                 continue
-            value = float(value) if key in ("threshold", "fade_seconds") else int(value)
+            value = (
+                float(value)
+                if key in ("threshold", "fade_seconds", "index_rate", "protect", "rms_mix_rate")
+                else int(value)
+            )
         elif key in _CHOICES:
             if not isinstance(value, str) or value not in _CHOICES[key]:
                 continue

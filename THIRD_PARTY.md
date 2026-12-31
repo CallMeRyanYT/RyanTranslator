@@ -12,7 +12,7 @@ RyanTranslator's MIT license covers the application code. Its dependencies, data
 ## Local language and voice engines
 
 - [Qwen3-4B GGUF](https://huggingface.co/Qwen/Qwen3-4B-GGUF) runs with [llama.cpp](https://github.com/ggml-org/llama.cpp) and [llama-cpp-python](https://github.com/abetlen/llama-cpp-python). The Windows package includes CPU and Vulkan backends from the same llama-cpp-python release. Model weights download separately.
-- The optional voice runtime uses [uv](https://github.com/astral-sh/uv), [PyTorch](https://pytorch.org/), [Transformers](https://github.com/huggingface/transformers), [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) and the [0.6B Base checkpoint](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base). [Silero](https://github.com/snakers4/silero-models) provides the separately downloaded v4 Russian voice. Consult model terms before commercial use.
+- The optional speech runtime uses [uv](https://github.com/astral-sh/uv), [PyTorch](https://pytorch.org/), [Transformers](https://github.com/huggingface/transformers), [Silero v4 Russian](https://github.com/snakers4/silero-models), [RVC inference modules](https://pypi.org/project/rvc-python/0.1.5/), [HuBERT and RMVPE weights](https://huggingface.co/lj1995/VoiceConversionWebUI) and optional [FAISS](https://github.com/facebookresearch/faiss). Review upstream terms before using these models commercially.
 - [python-sounddevice](https://github.com/spatialaudio/python-sounddevice) uses PortAudio. [edge-tts](https://github.com/rany2/edge-tts) communicates with Microsoft's speech service only when selected. [VB-Cable](https://vb-audio.com/Cable/) is a separate driver installed by the user.
 
 ## Windows distribution

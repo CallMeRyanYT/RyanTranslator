@@ -265,7 +265,7 @@ class Speech:
         mic=False,
         reference=False,
     ):
-        with self.lock:
+        with self.lock, memory.allocation:
             check_cancelled(stop)
             now = time.monotonic()
             if now - self.last_speech > 8:
@@ -417,9 +417,7 @@ class Speech:
                 if not (mic or reference) and (russian_only or lang == "ru"):
                     if strictness == "mixed":
                         text = russian_speech(text)
-                    passed_cyr, cyr_ratio, cyr_reason = check_cyrillic_ratio(
-                        text, strictness=strictness
-                    )
+                    passed_cyr, cyr_ratio, cyr_reason = check_cyrillic_ratio(text, strictness=strictness)
                     if not passed_cyr:
                         self.last_metrics = DecodeMetrics(
                             lang_gate_ms=lang_gate_ms,

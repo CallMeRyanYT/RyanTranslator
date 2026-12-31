@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QApplication, QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QWidget
 
 FLAGS = (
     Qt.WindowType.Tool
@@ -138,3 +138,51 @@ class Pill(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor("#45E7AB" if self.mic else "#50505B"))
             p.drawEllipse(86, 15, 6, 6)
+
+
+class TypeBar(QLineEdit):
+    submitted = Signal(str)
+    dismissed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(
+            Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setPlaceholderText("Speak to VC   •   English or /ru Привет     ↵ send     Esc cancel")
+        self.setMaxLength(350)
+        self.setStyleSheet(
+            "QLineEdit { background:#141419; color:white; border:2px solid #E11D48; padding:12px 18px; font: 16px 'Segoe UI'; selection-background-color:#E11D48; }"
+        )
+        self.returnPressed.connect(self.send)
+
+    def present(self):
+        from PySide6.QtGui import QCursor
+
+        screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        area = screen.availableGeometry()
+        self.resize(min(640, area.width() - 20), 60)
+        self.move(area.center().x() - self.width() // 2, area.bottom() - 150)
+        self.clear()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus()
+
+    def hideEvent(self, event):
+        self.dismissed.emit()
+        super().hideEvent(event)
+
+    def send(self):
+        text = self.text().strip()
+        self.hide()
+        self.clear()
+        if text:
+            self.submitted.emit(text)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+            self.clear()
+            return
+        super().keyPressEvent(event)
