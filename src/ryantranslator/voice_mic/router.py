@@ -96,6 +96,7 @@ class Gate:
             self.muted = True
             self.token.set()
             self.size = 0
+            self.deadline = None
             self.state = "idle"
             self.voice = None
             self.level = 0.0
@@ -155,6 +156,7 @@ class Gate:
                 return
             self.token.set()
             self.size = 0
+            self.deadline = None
             self.state = "idle"
             self.voice = None
 

@@ -128,7 +128,8 @@ class Studio(QObject):
         self.settings = [self.mic, self.cable, self.key, *toggles]
         controls.addWidget(
             label(
-                "Hold the key to mute the cable and record English. Release to speak Russian. Esc cancels. "
+                "Hold the key to mute the cable and record English. Release to speak Russian. "
+                "Tap Del (while holding the hotkey, translating, or speaking) or Esc to cancel. "
                 "Edge voices send Russian text to Microsoft. Use headphones for cues and monitoring.",
                 "sub",
                 True,

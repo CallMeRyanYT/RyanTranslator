@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.3.5 — Cancel Current Speech With Assigned Hotkey + Del
+
+- Added **`Del`** as an instant cancel key for Push-to-Translate (`recording`, `processing`, and `speaking`) alongside `Esc`—so if someone talks over you while holding your PTT hotkey (e.g. `F1`), translating, or playing Russian speech, tapping **`Del`** (or pressing **`<PTT hotkey> + Del`**) immediately cancels it and restores normal mic passthrough with a subtle headphone cue.
+- Prevented cancelling while holding the PTT key from accidentally starting a new recording or sending audio when you let go of the hotkey, and fixed cancelled playback status messages from being overwritten immediately.
+
 ## v2.3.4 — Reliable Web & Reverse Translation (Fix 429 TooManyRequests)
 
 - Fixed `Reverse translation unavailable. Check internet or choose Local LLM.` (and subtitle `Web translation unavailable: TooManyRequests`) caused by Google returning `HTTP 429` to the `httpx` HTTP/2 client introduced in `v2.3.0`.

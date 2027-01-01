@@ -70,17 +70,21 @@ def test_voice_fades_gain_resample_and_limiter():
     assert np.sqrt(np.mean(y[500:-500] ** 2)) == pytest.approx(0.07, abs=0.002)
 
 
-@pytest.mark.parametrize("command", ["esc", "press"])
+@pytest.mark.parametrize("command", ["esc", "del", "press", "press_del"])
 def test_hold_and_cancel_using_simulated_keyboard_and_stream(monkeypatch, command):
     import time
     from contextlib import nullcontext
     from types import SimpleNamespace
+
+    from PySide6.QtCore import Qt
 
     from ryantranslator.config import Config
     from ryantranslator.voice_mic import service
 
     v = service.VoiceService(None)
     held = set()
+    statuses = []
+    v.status.connect(statuses.append, Qt.ConnectionType.DirectConnection)
     monkeypatch.setattr(service, "key_down", lambda key: key in held)
     monkeypatch.setattr(router, "stream", lambda *_: nullcontext(SimpleNamespace(active=True)))
     monkeypatch.setattr(v, "_warm", lambda *_: None)
@@ -101,10 +105,98 @@ def test_hold_and_cancel_using_simulated_keyboard_and_stream(monkeypatch, comman
         held.clear()
         wait("speaking")
         assert np.allclose(block(v.gate), 0.5)
-        held.add(27 if command == "esc" else 5)
+        if command == "esc":
+            held.add(service.VK_ESCAPE)
+        elif command == "del":
+            held.add(service.VK_DELETE)
+        elif command == "press":
+            held.add(5)
+        else:
+            held.add(5)
+            time.sleep(0.02)
+            held.add(service.VK_DELETE)
         wait("idle")
+        time.sleep(0.03)
+        # Holding PTT after cancel must never restart recording until released.
+        assert v.gate.state == "idle"
+        assert np.allclose(block(v.gate), 0.15)
+        assert statuses[-1] == "Cancelled • mic passthrough restored"
+    finally:
+        v.disable()
+        v.thread.join(2)
+    assert not v.thread.is_alive()
+
+
+def test_del_cancels_while_holding_ptt_and_during_processing(monkeypatch):
+    import time
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ryantranslator.config import Config
+    from ryantranslator.voice_mic import service
+
+    v = service.VoiceService(None)
+    held = set()
+    translate_calls = []
+    processing_entered = Event()
+    processing_release = Event()
+
+    def fake_translate(cfg, token, audio, text):
+        translate_calls.append(token)
+        processing_entered.set()
+        processing_release.wait(2)
+        if token.is_set():
+            raise InterruptedError
+        return np.full(48000, 0.5, np.float32), "Привет", "Hello"
+
+    monkeypatch.setattr(service, "key_down", lambda key: key in held)
+    monkeypatch.setattr(router, "stream", lambda *_: nullcontext(SimpleNamespace(active=True)))
+    monkeypatch.setattr(v, "_warm", lambda *_: None)
+    monkeypatch.setattr(service, "_monitor", lambda *_: None)
+    monkeypatch.setattr(v, "translate", fake_translate)
+
+    def wait(state):
+        deadline = time.monotonic() + 2
+        while v.gate.state != state:
+            assert time.monotonic() < deadline
+            time.sleep(0.004)
+
+    v.start(Config(ptt_key="F1", tail_ms=20))
+    try:
+        # 1) Hold F1 to record, then tap Del while STILL holding F1 -> cancels cleanly without translating.
+        held.add(112)
+        wait("recording")
+        assert not block(v.gate).any()
+        held.add(service.VK_DELETE)
+        wait("idle")
+        held.discard(service.VK_DELETE)
+        time.sleep(0.04)
+        # Still holding F1 must NOT start a new recording; releasing F1 must NOT trigger translation.
+        assert v.gate.state == "idle"
+        assert np.allclose(block(v.gate), 0.15)
+        held.clear()
+        time.sleep(0.06)
+        assert v.gate.state == "idle"
+        assert translate_calls == []
+
+        # 2) Next normal F1 hold enters processing; pressing F1 + tapping Del cancels mid-translation.
+        held.add(112)
+        wait("recording")
+        block(v.gate)
+        held.clear()
+        assert processing_entered.wait(2)
+        assert v.gate.state == "processing"
+        held.add(112)
+        time.sleep(0.02)
+        held.add(service.VK_DELETE)
+        wait("idle")
+        assert translate_calls[0].is_set()
+        held.discard(service.VK_DELETE)
+        time.sleep(0.04)
+        assert v.gate.state == "idle"
         assert np.allclose(block(v.gate), 0.15)
     finally:
+        processing_release.set()
         v.disable()
         v.thread.join(2)
     assert not v.thread.is_alive()

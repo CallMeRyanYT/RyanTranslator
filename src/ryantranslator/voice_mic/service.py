@@ -27,6 +27,8 @@ from .soundboard import Board
 from .tts import Voices
 
 _DEFAULT_STREAM = router.stream
+VK_ESCAPE = 27
+VK_DELETE = 46
 
 
 def key_down(vk):
@@ -276,13 +278,17 @@ class VoiceService(QObject):
                             f"Mic live • Reconnected to {label} • Hold {cfg.ptt_key} to translate"
                         )
                     else:
-                        self.status.emit(f"Mic live • Hold {cfg.ptt_key} to translate. Esc cancels.")
+                        self.status.emit(
+                            f"Mic live • Hold {cfg.ptt_key} to translate • Del or Esc cancels"
+                        )
 
                     if not warmed:
                         warmed = True
                         background(self._warm, cfg, self.stop)
 
                     pressed = False
+                    cancel_pressed = False
+                    suppress_hold = False
                     old = "idle"
                     next_level = 0.0
                     while not self.stop.wait(0.008):
@@ -296,30 +302,51 @@ class VoiceService(QObject):
                             self.level.emit(min(1.0, gate.level * 3.5))
                             next_level = now + 0.04
                         down = not self.typing.is_set() and key_down(key)
-                        if not self.typing.is_set() and key_down(27) and gate.state != "idle":
+                        if not down:
+                            suppress_hold = False
+                        cancel_down = not self.typing.is_set() and (
+                            key_down(VK_ESCAPE) or (key != VK_DELETE and key_down(VK_DELETE))
+                        )
+                        cancelled_now = False
+                        if cancel_down and not cancel_pressed and gate.state != "idle":
                             gate.cancel()
+                            cancelled_now = True
+                            if down:
+                                suppress_hold = True
                             self.status.emit("Cancelled • mic passthrough restored")
                             self.hud.emit("")
-                        elif down and not pressed:
+                            t = np.arange(2400, dtype=np.float32) / 48000
+                            freq = np.linspace(540.0, 320.0, len(t), dtype=np.float32)
+                            cue = (
+                                np.sin(2 * np.pi * np.cumsum(freq) / 48000) * np.hanning(len(t))
+                            ).astype(np.float32)
+                            background(_monitor, cue, self.stop, 0.05)
+                        elif down and not pressed and not suppress_hold and not cancel_down:
                             if gate.state == "speaking":
                                 gate.cancel()
+                                cancelled_now = True
+                                suppress_hold = True
+                                self.status.emit("Cancelled • mic passthrough restored")
                                 self.hud.emit("")
                             elif token := gate.hold():
-                                self.hud.emit("🎙  Recording EN → RU…")
+                                self.hud.emit("🎙  Recording EN → RU…  •  Del to cancel")
                                 t = np.arange(3360, dtype=np.float32) / 48000
                                 cue = (np.sin(2 * np.pi * 720 * t) * np.hanning(len(t))).astype(
                                     np.float32
                                 )
                                 background(_monitor, cue, token, 0.06)
-                        elif down and gate.state == "recording":
+                        elif down and not suppress_hold and gate.state == "recording":
                             gate.deadline = None
                         elif not down and (item := gate.released(now, cfg.tail_ms)):
-                            self.hud.emit("Translating EN → RU…")
+                            self.hud.emit("Translating EN → RU…  •  Del to cancel")
                             background(self._send, gate, cfg, *item, "")
                         pressed = down
-                        if old == "speaking" and gate.state == "idle":
+                        cancel_pressed = cancel_down
+                        if old == "speaking" and gate.state == "idle" and not cancelled_now:
                             self.hud.emit("")
-                            self.status.emit(f"Mic live • Hold {cfg.ptt_key} to translate")
+                            self.status.emit(
+                                f"Mic live • Hold {cfg.ptt_key} to translate • Del or Esc cancels"
+                            )
                         old = gate.state
                 except Exception as exc:
                     if (
@@ -504,6 +531,7 @@ class VoiceService(QObject):
         samples = self.voices.synthesize(
             ru, cfg, self.progress, token, target if cfg.normalize_voice else None
         )
+        check_cancelled(token)
         rvc_ms = getattr(self.voices, "rvc_ms", 0)
         tts_ms = max(0, round((time.perf_counter() - t_tts) * 1000) - rvc_ms)
         total_ms = round((time.perf_counter() - t_total) * 1000)
