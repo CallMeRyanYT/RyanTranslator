@@ -2,9 +2,9 @@ from threading import Event, RLock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import httpx
 import numpy as np
 import pytest
+import requests
 
 from ryantranslator.ai import EnginePool, engine, translation
 from ryantranslator.ai.gigaam_stt import GigaSpeech, GigaStream, language_for
@@ -193,14 +193,79 @@ def test_phrase_lru_and_edited_slang(tmp_path):
     assert len(cache.entries) == 2000 and cache.get(0) == 0 and cache.get(1) is None
 
 
-def test_httpx_pool_reused(monkeypatch):
+def test_http_pool_reused_and_fallbacks_recover_from_429(monkeypatch):
     client = translation._session
-    assert isinstance(client, httpx.Client) and client.timeout.read == 1.0
-    get = Mock(return_value=httpx.Response(200, json=[[["Go!"]]]))
+    assert isinstance(client, requests.Session)
+
+    def fake_response(status, payload):
+        return SimpleNamespace(status_code=status, json=lambda: payload)
+
+    # 1. Primary gtx endpoint reuses the same keep-alive Session.
+    get = Mock(return_value=fake_response(200, [[["Go!"]]]))
     monkeypatch.setattr(client, "get", get)
     for _ in range(2):
         assert translation._google("Иди!", "ru") == "Go!"
     assert get.call_count == 2 and translation._session is client
+
+    # 2. If gtx returns 429, clients5 recovers seamlessly (both list and nested shapes).
+    get = Mock(
+        side_effect=[
+            fake_response(429, {}),
+            fake_response(200, ["Привет, как дела?"]),
+            fake_response(429, {}),
+            fake_response(200, [["Wait, I'm coming.", "ru"]]),
+        ]
+    )
+    monkeypatch.setattr(client, "get", get)
+    assert translation._google("Hello, how are you?", "en", "ru") == "Привет, как дела?"
+    assert translation._google("Подожди, я иду.", "auto", "en") == "Wait, I'm coming."
+
+    # 3. If both Google endpoints return 429, MyMemory recovers cleanly and unescapes HTML.
+    get = Mock(
+        side_effect=[
+            fake_response(429, {}),
+            fake_response(429, {}),
+            fake_response(
+                200,
+                {
+                    "responseStatus": 200,
+                    "quotaFinished": False,
+                    "responseData": {"translatedText": "Подожди &amp; не пикай!"},
+                },
+            ),
+        ]
+    )
+    monkeypatch.setattr(client, "get", get)
+    assert translation._google("Wait & don't peek!", "en", "ru") == "Подожди & не пикай!"
+
+
+def test_reverse_translation_not_blocked_by_inflight_subtitle(monkeypatch):
+    gate = Event()
+    entered = Event()
+
+    def slow_forward_fast_reverse(text, language, target="en"):
+        if target == "en":
+            entered.set()
+            gate.wait(2)
+            return "Hello"
+        return "Привет"
+
+    monkeypatch.setattr(translation, "_google", slow_forward_fast_reverse)
+    from threading import Thread
+
+    forward_result = []
+    t = Thread(
+        target=lambda: forward_result.append(translation._online("Привет", "ru", Event(), target="en")),
+        daemon=True,
+    )
+    t.start()
+    assert entered.wait(1)
+    try:
+        assert translation._online("Hello", "en", Event(), target="ru") == "Привет"
+    finally:
+        gate.set()
+        t.join(timeout=2)
+    assert forward_result == ["Hello"]
 
 
 @pytest.mark.parametrize("clean", [True, False])

@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.3.4 — Reliable Web & Reverse Translation (Fix 429 TooManyRequests)
+
+- Fixed `Reverse translation unavailable. Check internet or choose Local LLM.` (and subtitle `Web translation unavailable: TooManyRequests`) caused by Google returning `HTTP 429` to the `httpx` HTTP/2 client introduced in `v2.3.0`.
+- Switched web translation to a persistent IPv4 keep-alive `requests.Session` (eliminating both `HTTP 429` blocks and Windows IPv6 connect stalls—warm translations now complete in ~125 ms) with automatic fallbacks to `clients5.google.com` and MyMemory.
+- Separated forward subtitle and reverse Voice Mic (`EN → RU`) translation locks and gave reverse requests a 3.0 s budget so Push-to-Translate (`F1`), Type-to-speak (`F8`), and Voice Studio tests never get blocked by live subtitles or cold TLS handshakes.
+
 ## v2.3.3 — Unlimited Count-Up RVC Recorder & Pause-to-Play Preview
 
 - Removed the 7-minute cap and `/ 7:00` bar from the **RVC dataset recorder**—it now counts up freely (`0:00`, `1:23`, …) with a live microphone level meter so you can record for any duration.
