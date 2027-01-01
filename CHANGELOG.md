@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.3.6 — Selected RVC Profile Display & Voice Speed Slider
+
+- Saved the imported RVC `.pth` and `.index` filenames in profile metadata (`meta.json`) when importing checkpoints or ZIP exports.
+- Displayed the active model and index right inside the **Ryan RVC Profile** card (`Selected model: ryan_voice_250e_4500s.pth • Index: ryan_voice.index`) and in the **Voice mode** selector (`Ryan Profile (RVC · ryan_voice_250e_4500s)`), so you can always tell which checkpoint is loaded.
+- Remembered the last import folder in the **Import .pth or .zip** file dialog so switching between checkpoints in your voice folder takes one click.
+- Added a **Voice speed** slider (`0.65x` – `1.60x`) in Voice Studio to make all Russian voices (Online Neural, Offline Silero, and Ryan RVC) speak faster or slower without distorting vocal pitch, synced live and persisted across restarts.
+
 ## v2.3.5 — Cancel Current Speech With Assigned Hotkey + Del
 
 - Added **`Del`** as an instant cancel key for Push-to-Translate (`recording`, `processing`, and `speaking`) alongside `Esc`—so if someone talks over you while holding your PTT hotkey (e.g. `F1`), translating, or playing Russian speech, tapping **`Del`** (or pressing **`<PTT hotkey> + Del`**) immediately cancels it and restores normal mic passthrough with a subtle headphone cue.

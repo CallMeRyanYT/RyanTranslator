@@ -14,6 +14,7 @@ SETTINGS = (
     "voice",
     "voice_mode",
     "delivery",
+    "voice_speed",
     "pitch_shift",
     "protect",
     "index_rate",

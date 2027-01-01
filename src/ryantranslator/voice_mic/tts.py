@@ -54,11 +54,11 @@ def decode_mp3_bytes(data: bytes, rate: int = 48000) -> np.ndarray:
     return np.ascontiguousarray(np.concatenate(chunks), dtype=np.float32)
 
 
-def _format_rate(speed: int | str | None) -> str:
+def _format_rate(speed: int | float | str | None) -> str:
     if isinstance(speed, str) and speed.endswith("%"):
         return speed
-    value = int(speed or 0)
-    value = max(-40, min(60, value))
+    value = round(float(speed or 0))
+    value = max(-50, min(80, value))
     return f"{value:+d}%"
 
 
@@ -80,19 +80,22 @@ def shape(audio, rate, target=None):
     return np.ascontiguousarray(result, dtype=np.float32)
 
 
-async def _edge_stream_bytes(text: str, voice_id: str, rate: str, stop) -> bytes:
+async def _edge_stream_bytes(
+    text: str, voice_id: str, rate: str, stop, *, pitch: str | None = None
+) -> bytes:
     """Stream MP3 audio bytes from Microsoft Edge TTS directly into memory (IPv4 fast path)."""
     import aiohttp
     import edge_tts
 
     buf = io.BytesIO()
     connector = aiohttp.TCPConnector(family=socket.AF_INET)
+    edge_pitch = pitch if pitch is not None else {"-5%": "-3Hz", "+18%": "+5Hz"}.get(rate, "+0Hz")
     try:
         comm = edge_tts.Communicate(
             text,
             voice_id,
             rate=rate,
-            pitch={"-5%": "-3Hz", "+18%": "+5Hz"}.get(rate, "+0Hz"),
+            pitch=edge_pitch,
             connector=connector,
             connect_timeout=1,
             receive_timeout=2,
@@ -206,12 +209,16 @@ class Voices:
             self._silero_verified = True
         return self._call(action, progress, stop, speaker=speaker, text=text)
 
+    def profile_info(self) -> dict[str, str]:
+        return profiles.read_meta(self.folder)
+
     def import_profile(self, path, index, progress, stop):
         with self.lock:
-            profiles.install(
+            meta = profiles.install(
                 path, index, self.folder, lambda p: self._call("validate", progress, stop, path=str(p))
             )
             self.unload()
+            return meta
 
     def unload(self):
         from threading import Event
@@ -271,12 +278,18 @@ class Voices:
                 **params,
             )
 
-    def _edge_synthesize(self, text: str, voice_key: str, speed, stop) -> np.ndarray:
+    def _edge_synthesize(
+        self, text: str, voice_key: str, speed, stop, *, pitch: str | None = None
+    ) -> np.ndarray:
         voice_id = VOICES[voice_key]
         rate = _format_rate(speed)
-        raw_mp3 = asyncio.run(
-            asyncio.wait_for(_edge_stream_bytes(text, voice_id, rate, stop), timeout=EDGE_TIMEOUT)
+        default_pitch = {"-5%": "-3Hz", "+18%": "+5Hz"}.get(rate, "+0Hz")
+        coro = (
+            _edge_stream_bytes(text, voice_id, rate, stop, pitch=pitch)
+            if pitch is not None and pitch != default_pitch
+            else _edge_stream_bytes(text, voice_id, rate, stop)
         )
+        raw_mp3 = asyncio.run(asyncio.wait_for(coro, timeout=EDGE_TIMEOUT))
         check_cancelled(stop)
         self.backend = voice_id
         return decode_mp3_bytes(raw_mp3, rate=48000)
@@ -296,12 +309,20 @@ class Voices:
 
     def base_voice(self, text, cfg, progress, stop):
         with self.lock:
-            speed = {"Chill": -5, "Normal": 8, "Hyped": 18}[cfg.delivery]
+            base_speed, pitch_factor, edge_pitch = {
+                "Chill": (-5.0, 0.975, "-3Hz"),
+                "Normal": (8.0, 1.0, "+0Hz"),
+                "Hyped": (18.0, 1.04, "+5Hz"),
+            }[cfg.delivery]
+            speed_mult = float(np.clip(getattr(cfg, "voice_speed", 1.0), 0.65, 1.6))
+            combined_speed = ((1.0 + base_speed / 100.0) * speed_mult - 1.0) * 100.0
             speaker = cfg.voice
             if speaker in VOICES:
                 if time.monotonic() >= self._edge_retry_at:
                     try:
-                        return self._edge_synthesize(text, speaker, speed, stop)
+                        return self._edge_synthesize(
+                            text, speaker, combined_speed, stop, pitch=edge_pitch
+                        )
                     except Exception:
                         check_cancelled(stop)
                         self._edge_retry_at = time.monotonic() + EDGE_BACKOFF
@@ -309,7 +330,7 @@ class Voices:
                 progress("Using offline Silero", 96)
             audio = self._local("silero", text, progress, stop, speaker=speaker)
             self.backend = "Silero • " + speaker
-            return delivery(audio, speed)
+            return delivery(audio, combined_speed, pitch=pitch_factor)
 
     def synthesize(self, text, cfg, progress, stop, target=0.08):
         with self.lock:
@@ -335,24 +356,30 @@ class Voices:
             return shape(audio, 48000, target)
 
 
-def delivery(audio, speed):
+def delivery(audio, speed, *, pitch=None):
     """Apply tempo independently of pitch to the offline PCM stream."""
     from fractions import Fraction
 
     import av
 
-    pitch = {-5: 0.975, 8: 1, 18: 1.04}[speed]
+    if pitch is None:
+        pitch = {-5: 0.975, 8: 1.0, 18: 1.04}.get(speed, 1.0)
+    tempo = max(0.5, min(2.0, (1.0 + speed / 100.0) / pitch))
+    if abs(pitch - 1.0) < 1e-4 and abs(tempo - 1.0) < 1e-4:
+        return np.ascontiguousarray(audio, dtype=np.float32)
     frame = av.AudioFrame.from_ndarray(audio.reshape(1, -1), format="flt", layout="mono")
     frame.sample_rate = 48000
     frame.time_base = Fraction(1, 48000)
     graph = av.filter.Graph()
-    graph.link_nodes(
+    nodes = [
         graph.add_abuffer(sample_rate=48000, format="flt", layout="mono", time_base=frame.time_base),
-        graph.add("asetrate", str(round(48000 * pitch))),
-        graph.add("aresample", "48000"),
-        graph.add("atempo", str((1 + speed / 100) / pitch)),
-        graph.add("abuffersink"),
-    )
+    ]
+    if abs(pitch - 1.0) >= 1e-4:
+        nodes.append(graph.add("asetrate", str(round(48000 * pitch))))
+        nodes.append(graph.add("aresample", "48000"))
+    nodes.append(graph.add("atempo", f"{tempo:.4f}"))
+    nodes.append(graph.add("abuffersink"))
+    graph.link_nodes(*nodes)
     graph.configure()
     graph.push(frame)
     graph.push(None)

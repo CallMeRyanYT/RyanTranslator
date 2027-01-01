@@ -73,12 +73,17 @@ def test_reject_training_files(tmp_path, name):
 
 
 def test_profile_install_and_failed_replacement(tmp_path):
-    pth = tmp_path / "test.pth"
+    pth = tmp_path / "ryan_voice_200e_3600s.pth"
     pth.write_bytes(b"test")
     idx = tmp_path / "added.index"
     idx.write_bytes(b"index")
     folder = tmp_path / "dest"
-    profiles.install(pth, idx, folder, quiet)
+    assert profiles.read_meta(folder) == {}
+    meta = profiles.install(pth, idx, folder, quiet)
+    assert meta["model_name"] == "ryan_voice_200e_3600s.pth"
+    assert meta["index_name"] == "added.index"
+    assert profiles.read_meta(folder)["model_name"] == "ryan_voice_200e_3600s.pth"
+    assert profiles.read_meta(folder)["index_name"] == "added.index"
     assert (folder / "ryan.index").read_bytes() == b"index"
     first = (folder / "validated").read_text()
     archive = tmp_path / "Ryan.zip"
@@ -93,10 +98,62 @@ def test_profile_install_and_failed_replacement(tmp_path):
     with pytest.raises(ValueError, match="Invalid"):
         profiles.install(archive, None, folder, fail)
     assert (folder / "ryan.pth").read_bytes() == b"test"
+    assert profiles.read_meta(folder)["model_name"] == "ryan_voice_200e_3600s.pth"
     profiles.install(archive, None, folder, quiet)
     assert not (tmp_path / "escape.pth").exists()
     assert (folder / "ryan.pth").read_bytes() == b"second"
     assert (folder / "ryan.index").read_bytes() == b"new" and first != (folder / "validated").read_text()
+    assert profiles.read_meta(folder)["model_name"] == "escape.pth"
+    assert profiles.read_meta(folder)["index_name"] == "added.index"
+
+
+def test_studio_displays_selected_rvc_profile_name(tmp_path, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from ryantranslator.ui.dashboard import Dashboard
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = Dashboard(Config(visible=False), interactive=False)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    studio = window.studio
+    try:
+        assert "None" in studio.selected_profile.text()
+        assert studio.mode.itemText(studio.mode.findData("ryan_rvc")) == "Ryan Profile (RVC)"
+
+        pth = tmp_path / "ryan_voice_200e_3600s.pth"
+        idx = tmp_path / "ryan_voice.index"
+        pth.write_bytes(b"weights")
+        idx.write_bytes(b"index")
+        profiles.install(pth, idx, studio.voices.folder, quiet)
+        studio._profile_status()
+        assert (
+            studio.selected_profile.text()
+            == "Selected model: ryan_voice_200e_3600s.pth  •  Index: ryan_voice.index"
+        )
+        assert (
+            studio.mode.itemText(studio.mode.findData("ryan_rvc"))
+            == "Ryan Profile (RVC · ryan_voice_200e_3600s)"
+        )
+
+        # Switching to another checkpoint updates both the label and Voice mode dropdown.
+        pth2 = tmp_path / "ryan_voice_250e_4500s.pth"
+        pth2.write_bytes(b"weights2")
+        profiles.install(pth2, None, studio.voices.folder, quiet)
+        studio._profile_status()
+        assert studio.selected_profile.text() == "Selected model: ryan_voice_250e_4500s.pth  •  No index"
+        assert (
+            studio.mode.itemText(studio.mode.findData("ryan_rvc"))
+            == "Ryan Profile (RVC · ryan_voice_250e_4500s)"
+        )
+    finally:
+        window.overlay.hide()
+        window.save_timer.stop()
+        studio.close()
+        window.deleteLater()
+        app.processEvents()
 
 
 def test_auto_pitch_and_clean_dataset(tmp_path):
@@ -130,6 +187,32 @@ def test_offline_presets_and_delivery(monkeypatch, speaker):
         for d in ("Chill", "Normal", "Hyped")
     ]
     assert calls == [speaker] * 3 and lengths[0] > lengths[1] > lengths[2]
+
+
+def test_voice_speed_slider_scales_tempo_and_persists(tmp_path, monkeypatch):
+    v = tts.Voices()
+    monkeypatch.setattr(v, "_local", lambda *args, **kwargs: tone(seconds=2))
+    slow = len(v.synthesize("Погнали!", Config(voice="eugene", voice_speed=0.75), quiet, Event()))
+    normal = len(v.synthesize("Погнали!", Config(voice="eugene", voice_speed=1.0), quiet, Event()))
+    fast = len(v.synthesize("Погнали!", Config(voice="eugene", voice_speed=1.4), quiet, Event()))
+    assert slow > normal > fast
+    assert slow / normal == pytest.approx(1.0 / 0.75, rel=0.06)
+    assert normal / fast == pytest.approx(1.4, rel=0.06)
+
+    edge_calls = []
+
+    def fake_edge(text, voice_key, speed, stop, *, pitch=None):
+        edge_calls.append((tts._format_rate(speed), pitch))
+        return tone()
+
+    monkeypatch.setattr(v, "_edge_synthesize", fake_edge)
+    v.base_voice("Да", Config(voice="dmitry", delivery="Hyped", voice_speed=1.2), quiet, Event())
+    assert edge_calls == [("+42%", "+5Hz")]
+
+    path = tmp_path / "cfg.json"
+    cfg = Config(voice_speed=1.25)
+    cfg.save(path)
+    assert Config.load(path).voice_speed == pytest.approx(1.25)
 
 
 def test_preloaded_pipeline_and_preset_fallback(tmp_path, monkeypatch):

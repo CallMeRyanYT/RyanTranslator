@@ -156,6 +156,9 @@ class Studio(QObject):
             self.delivery.addButton(pill)
             pills.append(pill)
         field(controls, "Delivery", *pills, None)
+        self.speed = self._slider(controls, "Voice speed", "voice_speed", 65, 160, 100, "x")
+        self.speed.setSingleStep(5)
+        self.speed.setPageStep(5)
         self._slider(controls, "Release tail", "tail_ms", 0, 300, unit=" ms")
         self._slider(controls, "Mic noise gate", "noise_gate", -65, -15, unit=" dB")
         self.type_edit = QKeySequenceEdit(QKeySequence(self.cfg.type_key))
@@ -179,6 +182,10 @@ class Studio(QObject):
         profile.addLayout(
             row(label("Ryan RVC Profile", "title"), self.profile, None, self.importer, self.preload)
         )
+        self.selected_profile = label(
+            "Selected model: None — import a .pth or .zip to use your voice", "status", True
+        )
+        profile.addWidget(self.selected_profile)
         self.progress = QProgressBar()
         self.progress.hide()
         profile.addWidget(self.progress)
@@ -490,8 +497,27 @@ class Studio(QObject):
         self.preview_record.setIcon(icon("stop" if self._previewing else "play"))
 
     def _profile_status(self):
-        exists = (self.voices.folder / "ryan.pth").is_file()
+        info = self.voices.profile_info()
+        exists = bool(info)
+        model_name = info.get("model_name", "")
+        index_name = info.get("index_name", "")
         self.profile.setText(self.voices.loaded or ("Ready" if exists else "No profile"))
+        if exists:
+            index_part = f"Index: {index_name}" if index_name else "No index"
+            self.selected_profile.setText(f"Selected model: {model_name}  •  {index_part}")
+            self.selected_profile.setToolTip(
+                f"Active RVC model: {model_name}" + (f"\nIndex: {index_name}" if index_name else "")
+            )
+            mode_label = f"Ryan Profile (RVC · {Path(model_name).stem})"
+        else:
+            self.selected_profile.setText(
+                "Selected model: None — import a .pth or .zip to use your voice"
+            )
+            self.selected_profile.setToolTip("")
+            mode_label = "Ryan Profile (RVC)"
+        idx = self.mode.findData("ryan_rvc")
+        if idx >= 0 and self.mode.itemText(idx) != mode_label:
+            self.mode.setItemText(idx, mode_label)
         self.preload.setText("Unload" if self.voices.loaded else "Preload")
         self.preload.setEnabled(exists and self.busy is None and self.cfg.voice_mode == "ryan_rvc")
 
@@ -504,7 +530,7 @@ class Studio(QObject):
             value.setText(
                 "Off"
                 if key == "noise_gate" and v == -65
-                else f"{v / scale:.2f}"
+                else f"{v / scale:.2f}{unit}"
                 if scale != 1
                 else f"{v}{unit}"
             )
@@ -678,8 +704,10 @@ class Studio(QObject):
         background(render)
 
     def _import(self):
+        last_dir = self.voices.profile_info().get("source_dir", "")
+        start_dir = last_dir if last_dir and Path(last_dir).is_dir() else ""
         path, _ = QFileDialog.getOpenFileName(
-            self.dashboard, "Import trusted Applio export", "", "RVC export (*.pth *.zip)"
+            self.dashboard, "Import trusted Applio export", start_dir, "RVC export (*.pth *.zip)"
         )
         if not path:
             return
@@ -875,8 +903,9 @@ class Studio(QObject):
                     dataset.save(Path(path), dataset.clean(read_audio(self.dataset)))
                     message = f"Exported to {path}"
                 elif action == "import":
-                    self.voices.import_profile(path, index, progress, stop)
-                    message = "Imported Ryan Profile"
+                    meta = self.voices.import_profile(path, index, progress, stop)
+                    name = (meta or {}).get("model_name") or Path(path).name
+                    message = f"Imported {name}"
                 elif action == "preload":
                     message = self.voices.preload(progress, stop)
                 elif action == "pitch":

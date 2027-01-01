@@ -77,6 +77,7 @@ class Config:
     voice: str = "dmitry"
     voice_mode: str = "default_voices"
     delivery: str = "Normal"
+    voice_speed: float = 1.0
     pitch_shift: int = 0
     index_rate: float = 0.65
     protect: float = 0.33
@@ -233,6 +234,7 @@ _LIMITS = {
     "y": (-100000, 100000),
     "width": (300, 32000),
     "sidetone": (0, 70),
+    "voice_speed": (0.65, 1.6),
     "pitch_shift": (-12, 12),
     "index_rate": (0, 1),
     "protect": (0, 0.5),
@@ -294,7 +296,8 @@ def _restore(obj, data: dict) -> None:
                 continue
             value = (
                 float(value)
-                if key in ("threshold", "fade_seconds", "index_rate", "protect", "rms_mix_rate")
+                if key
+                in ("threshold", "fade_seconds", "voice_speed", "index_rate", "protect", "rms_mix_rate")
                 else int(value)
             )
         elif key in _CHOICES:
